@@ -26,7 +26,7 @@ use snarkvm::{
         narwhal::{BatchCertificate, BatchHeader, Transmission, TransmissionID},
     },
     prelude::{Address, Field, Network, Result, anyhow, bail, ensure},
-    utilities::{cfg_into_iter, cfg_iter},
+    utilities::cfg_into_iter,
 };
 
 use anyhow::Context;
@@ -619,8 +619,15 @@ impl<N: Network> Storage<N> {
             bail!("Storage failed to retrieve the committee lookback for round {round} {gc_log}")
         };
         // Ensure the author is in the committee.
-        if !committee_lookback.is_committee_member(batch_header.author()) {
+        if !committee_lookback.contains_validator_identity(&batch_header.author_identity())? {
             bail!("Author {} is not in the committee for round {round} {gc_log}", batch_header.author())
+        }
+
+        if let Some(genesis) = batch_header.genesis_hash() {
+            ensure!(genesis == self.ledger.get_block_hash(0)?, "Batch is for a different genesis");
+        }
+        if batch_header.genesis_hash().is_some() || !committee_lookback.t_members().is_empty() {
+            ensure!(batch_header.committee_id() == committee_lookback.id(), "Batch has a different committee ID");
         }
 
         // Check the timestamp for liveness.
@@ -729,33 +736,30 @@ impl<N: Network> Storage<N> {
     /// we have `N >= 3f + 1`, which implies `N - f >= 2f + 1`, which is always `> f`;
     /// `N - f` is the quorum stake.
     pub fn check_incoming_certificate(&self, certificate: &BatchCertificate<N>) -> Result<()> {
-        // Retrieve the certificate author and round.
-        let certificate_author = certificate.author();
-        let certificate_round = certificate.round();
+        let round = certificate.round();
+        let committee = self.ledger.get_committee_lookback_for_round(round)?;
+        if let Some(genesis) = certificate.genesis_hash() {
+            ensure!(genesis == self.ledger.get_block_hash(0)?, "Certificate is for a different genesis");
+        }
+        if certificate.genesis_hash().is_some() || !committee.t_members().is_empty() {
+            ensure!(certificate.committee_id() == committee.id(), "Certificate has a different committee ID");
+        }
 
-        // Retrieve the committee lookback.
-        let committee_lookback = self.ledger.get_committee_lookback_for_round(certificate_round)?;
-
-        // Ensure that the signers of the certificate reach the quorum threshold.
-        // Note that certificate.signers() only returns the endorsing signers, not the author.
-        let mut signers: HashSet<Address<N>> = certificate.signers().iter().copied().collect();
-        signers.insert(certificate_author);
-        ensure!(
-            committee_lookback.is_quorum_threshold_reached(&signers),
-            "Certificate '{}' for round {certificate_round} does not meet quorum requirements",
-            certificate.id()
-        );
-
-        // Ensure that the signers of the certificate are in the committee.
-        cfg_iter!(&signers).try_for_each(|signer| {
+        let mut signers = HashSet::with_capacity(certificate.signers().len() + 1);
+        for identity in std::iter::once(certificate.author_identity()).chain(certificate.signer_identities()) {
+            let signer = identity.committee_address()?;
             ensure!(
-                committee_lookback.is_committee_member(*signer),
-                "Signer '{signer}' of certificate '{}' for round {certificate_round} is not in the committee",
+                committee.contains_validator_identity(&identity)?,
+                "Signer '{signer}' of certificate '{}' for round {round} is not in the committee",
                 certificate.id()
             );
-            Ok(())
-        })?;
-
+            ensure!(signers.insert(signer), "Duplicate certificate signer {signer}");
+        }
+        ensure!(
+            committee.is_quorum_threshold_reached(&signers),
+            "Certificate '{}' for round {round} does not meet quorum requirements",
+            certificate.id()
+        );
         Ok(())
     }
 
@@ -807,9 +811,6 @@ impl<N: Network> Storage<N> {
         let round = certificate.round();
         // Retrieve the GC round.
         let gc_round = self.gc_round();
-        // Construct a GC log message.
-        let gc_log = format!("(gc = {gc_round})");
-
         // Ensure the certificate ID does not already exist in storage.
         if self.contains_certificate(certificate.id()) {
             return Err(CheckCertificateError::SameCertificate { round, gc_round });
@@ -835,32 +836,7 @@ impl<N: Network> Storage<N> {
         // Check the timestamp for liveness.
         check_timestamp_for_liveness(certificate.timestamp())?;
 
-        // Retrieve the committee lookback for the batch round.
-        let Ok(committee_lookback) = self.ledger.get_committee_lookback_for_round(round) else {
-            return Err(anyhow!("Storage failed to retrieve the committee for round {round} {gc_log}").into());
-        };
-
-        // Initialize a set of the signers.
-        let mut signers = HashSet::with_capacity(certificate.signers().len() + 1);
-        // Append the batch author.
-        signers.insert(certificate.author());
-
-        // Iterate over the signers.
-        for signer in certificate.signers().iter().copied() {
-            // Ensure the signer is in the committee.
-            if !committee_lookback.is_committee_member(signer) {
-                return Err(anyhow!("Signer {signer} is not in the committee for round {round} {gc_log}").into());
-            }
-            // Append the signer.
-            signers.insert(signer);
-        }
-
-        // Ensure the signatures have reached the quorum threshold.
-        if !committee_lookback.is_quorum_threshold_reached(&signers) {
-            return Err(
-                anyhow!("Signatures for a batch in round {round} did not reach quorum threshold {gc_log}").into()
-            );
-        }
+        self.check_incoming_certificate(certificate)?;
 
         Ok(missing_transmissions)
     }

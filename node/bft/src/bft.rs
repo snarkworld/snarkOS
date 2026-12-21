@@ -20,7 +20,7 @@ use crate::{
     sync::SyncCallback,
 };
 
-use snarkos_account::Account;
+use crate::ValidatorAccount;
 use snarkos_node_bft_ledger_service::LedgerService;
 use snarkos_node_sync::{BlockSync, Ping};
 use snarkos_utilities::{
@@ -81,7 +81,7 @@ impl<N: Network> BFT<N> {
     /// Initializes a new instance of the BFT.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        account: Account<N>,
+        account: impl Into<ValidatorAccount<N>>,
         storage: Storage<N>,
         ledger: Arc<dyn LedgerService<N>>,
         block_sync: Arc<BlockSync<N>>,
@@ -806,7 +806,7 @@ impl<N: Network> BFT<N> {
                     for certificate in commit_subdag.values().flatten() {
                         metrics::histogram(
                             metrics::bft::SUBDAG_CERTIFICATE_SIGNATURES,
-                            certificate.signatures().len() as f64,
+                            certificate.validator_signatures().len() as f64,
                         );
                         metrics::histogram(
                             metrics::bft::SUBDAG_CERTIFICATE_PREVIOUS_REFS,

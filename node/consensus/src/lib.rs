@@ -26,11 +26,13 @@ extern crate tracing;
 #[cfg(feature = "metrics")]
 extern crate snarkos_node_metrics as metrics;
 
+#[cfg(test)]
 use snarkos_account::Account;
 use snarkos_node_bft::{
     BFT,
     MAX_BATCH_DELAY,
     Primary,
+    ValidatorAccount,
     helpers::{
         ConsensusReceiver,
         ConsensusSender,
@@ -228,7 +230,7 @@ impl<N: Network> Consensus<N> {
     /// Initializes a new instance of consensus.
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
-        account: Account<N>,
+        account: impl Into<ValidatorAccount<N>>,
         ledger: Arc<dyn LedgerService<N>>,
         block_sync: Arc<BlockSync<N>>,
         ip: Option<SocketAddr>,
@@ -672,7 +674,11 @@ impl<N: Network> Consensus<N> {
             Via::Client => transaction,
             Via::Gossip => {
                 // Before any proof work, check that the memory pool would admit the transaction.
-                if !self.transactions_queue.read().would_admit(transaction.is_execute(), priority_fee) {
+                if !self
+                    .transactions_queue
+                    .read()
+                    .would_admit(transaction.is_execute() || transaction.is_builtin(), priority_fee)
+                {
                     self.seen_transactions.lock().forget([&transaction_id]);
                     #[cfg(feature = "metrics")]
                     {
@@ -841,6 +847,7 @@ impl<N: Network> Consensus<N> {
                 Transaction::Deploy(..) => "deployment",
                 Transaction::Execute(..) => "execution",
                 Transaction::Fee(..) => "fee",
+                Transaction::Builtin(..) => "built-in",
             };
             trace!("Adding unconfirmed {tx_type_str} transaction '{}' to the memory pool...", fmt_id(transaction_id));
             // Send the unconfirmed transaction to the primary, and run the callback once it is verified.
@@ -883,7 +890,7 @@ impl<N: Network> Consensus<N> {
         Ok(())
     }
 
-    /// Checks the fee of the given transaction, or the whole transaction if it has no fee, and returns the
+    /// Checks the fee of the transaction, or the whole transaction if it has no fee transition, and returns the
     /// transaction. The record a private fee consumes must not be spent in the ledger; then the ledger
     /// checks the fee (see [`LedgerService::check_fee`]), at most `MAX_PARALLEL_FEE_CHECKS` at a time. The
     /// deployment or execution proof is left to the BFT worker.
@@ -937,6 +944,7 @@ impl<N: Network> Consensus<N> {
         [
             transaction.execution().map(|execution| execution.global_state_root()),
             transaction.fee_transition().map(|fee| fee.global_state_root()),
+            transaction.builtin().map(|signed| signed.body.state_root),
         ]
         .into_iter()
         .flatten()

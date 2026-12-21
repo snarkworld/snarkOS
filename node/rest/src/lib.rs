@@ -469,6 +469,14 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             .route("/committee/{height}", get(Self::get_committee))
             .route("/delegators/{validator}", get(Self::get_delegators_for_validator));
 
+        let routes = if N::CREDITS_ALIAS_FREEZE_HEIGHT.is_some() {
+            routes
+                .route("/account/{owner}/sharing-key", get(Self::get_account_directory::<false>))
+                .route("/account/{owner}/migration-proof", get(Self::get_account_directory::<true>))
+        } else {
+            routes
+        };
+
         // If the node is a validator, enable the BFT connections endpoints.
         let routes = match self.consensus {
             Some(_) => routes
@@ -934,6 +942,25 @@ mod route_tests {
             programs_summary: Default::default(),
             history_compat: None,
             deployment_freeze: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn account_directory_routes_observe_freeze() {
+        let (ledger, key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger).await;
+        let owner = Address::try_from(&key).expect("test address");
+        for suffix in ["sharing-key", "migration-proof"] {
+            let path = format!("/account/{owner}/{suffix}");
+            let expected = if CurrentNetwork::CREDITS_ALIAS_FREEZE_HEIGHT.is_some() {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(get(&rest, &path).await.0, expected);
+            if CurrentNetwork::CREDITS_ALIAS_FREEZE_HEIGHT.is_some() {
+                assert_eq!(get(&rest, &format!("/account/invalid/{suffix}")).await.0, StatusCode::BAD_REQUEST);
+            }
         }
     }
 

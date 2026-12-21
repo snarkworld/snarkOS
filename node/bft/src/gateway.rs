@@ -20,11 +20,14 @@ use crate::{
     MAX_BATCH_DELAY,
     MAX_FETCH_TIMEOUT,
     MEMORY_POOL_PORT,
+    ValidatorAccount,
     Worker,
     events::{DisconnectReason, EventCodec, PrimaryPing},
     helpers::{Cache, PrimarySender, Storage, SyncSender, UpgradeMonitor, WorkerSender, assign_to_worker},
     spawn_blocking,
 };
+mod validator_proof;
+
 use smol_str::SmolStr;
 use snarkos_account::Account;
 use snarkos_node_bft_events::{
@@ -66,6 +69,7 @@ use snarkos_node_network::{
     log_repo_sha_comparison,
     noise::{
         HandshakeProtocol,
+        MAX_HANDSHAKE_PAYLOAD_LEN,
         NoiseSession,
         PendingSession,
         Role,
@@ -96,7 +100,7 @@ use snarkos_utilities::{
     locks::parking_lot::{Mutex, RwLock},
 };
 use snarkvm::{
-    console::prelude::*,
+    console::{account::ValidatorIdentity, prelude::*},
     ledger::{
         committee::Committee,
         narwhal::{BatchHeader, Data},
@@ -122,6 +126,22 @@ use tokio::{
     task::{self, JoinHandle},
 };
 use tokio_util::sync::CancellationToken;
+
+/// The first gateway handshake version carrying the devnet validator proof.
+const VALIDATOR_PROOF_VERSION: u32 = 15;
+/// An empty inline proof at this version is followed by an encrypted proof frame.
+const VALIDATOR_DEFERRED_PROOF_VERSION: u32 = 16;
+/// Bounds encrypted proof and verdict frames while the validator's identity is still unverified.
+const MAX_VALIDATOR_AUTH_FRAME_LEN: usize = 8 * 1024;
+// An initiator payload starts with its event version; zero is reserved for the framed proof.
+const VALIDATOR_INITIATOR_PROOF: [u8; 4] = [0; 4];
+// ResponderProof uses tags 0 and 1 for legacy acceptance and rejection.
+const VALIDATOR_RESPONDER_PROOF: u8 = 2;
+
+enum InitiatorBinding<'a, N: Network> {
+    Legacy(Data<Signature<N>>),
+    Transparent { metadata: &'a [u8], proof: &'a [u8] },
+}
 
 /// The maximum interval of events to cache.
 const CACHE_EVENTS_INTERVAL: i64 = (MAX_BATCH_DELAY.as_secs()) as i64; // seconds
@@ -195,7 +215,7 @@ impl<N: Network> Deref for Gateway<N> {
 
 pub struct InnerGateway<N: Network> {
     /// The account of the node.
-    account: Account<N>,
+    account: ValidatorAccount<N>,
     /// The storage.
     storage: Storage<N>,
     /// The ledger service.
@@ -265,7 +285,7 @@ impl<N: Network> Gateway<N> {
     /// Initializes a new gateway.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        account: Account<N>,
+        account: impl Into<ValidatorAccount<N>>,
         storage: Storage<N>,
         ledger: Arc<dyn LedgerService<N>>,
         ip: Option<SocketAddr>,
@@ -274,6 +294,9 @@ impl<N: Network> Gateway<N> {
         node_data_dir: NodeDataDir,
         dev: Option<u16>,
     ) -> Result<Self> {
+        let account = account.into();
+        ensure!(!account.is_transparent() || dev.is_some(), "Transparent validators require dev mode");
+
         // Initialize the gateway IP.
         let ip = match (ip, dev) {
             (None, Some(dev)) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, MEMORY_POOL_PORT + dev)),
@@ -450,7 +473,16 @@ impl<N: Network> CommunicationService for Gateway<N> {
 impl<N: Network> Gateway<N> {
     /// Returns the account of the node.
     pub fn account(&self) -> &Account<N> {
+        self.account.transport()
+    }
+
+    pub(crate) fn validator_account(&self) -> &ValidatorAccount<N> {
         &self.account
+    }
+
+    /// Returns the local validator address used for consensus.
+    pub fn validator_address(&self) -> Address<N> {
+        self.account.address()
     }
 
     /// Returns the dev identifier of the node.
@@ -554,38 +586,49 @@ impl<N: Network> Gateway<N> {
 
     /// Returns `true` if the given address is an authorized validator.
     pub fn is_authorized_validator_address(&self, validator_address: Address<N>) -> bool {
-        // Determine if the validator address is a member of the committee lookback,
-        // the current committee, or the previous committee lookbacks.
-        // We allow leniency in this validation check in order to accommodate these two scenarios:
-        //  1. New validators should be able to connect immediately once bonded as a committee member.
-        //  2. Existing validators must remain connected until they are no longer bonded as a committee member.
-        //     (i.e. meaning they must stay online until the next block has been produced)
+        self.matches_recent_committee(|committee| {
+            if self.supports_validator_proofs() {
+                committee.is_committee_member(validator_address)
+            } else {
+                committee.is_legacy_signer(validator_address)
+            }
+        })
+    }
 
-        // Determine if the validator is in the current committee with lookback.
+    /// Includes recent lookbacks so validators can connect across a committee transition.
+    fn matches_recent_committee(&self, matches: impl Fn(&Committee<N>) -> bool) -> bool {
         if self
             .ledger
             .get_committee_lookback_for_round(self.storage.current_round())
-            .is_ok_and(|committee| committee.is_committee_member(validator_address))
+            .is_ok_and(|committee| matches(&committee))
+            || self.ledger.current_committee().is_ok_and(|committee| matches(&committee))
         {
             return true;
         }
 
-        // Determine if the validator is in the latest committee on the ledger.
-        if self.ledger.current_committee().is_ok_and(|committee| committee.is_committee_member(validator_address)) {
-            return true;
-        }
-
-        // Retrieve the previous block height to consider from the sync tolerance.
         let previous_block_height = self.ledger.latest_block_height().saturating_sub(MAX_BLOCKS_BEHIND);
-        // Determine if the validator is in any of the previous committee lookbacks.
         match self.ledger.get_block_round(previous_block_height) {
             Ok(block_round) => (block_round..self.storage.current_round()).step_by(2).any(|round| {
-                self.ledger
-                    .get_committee_lookback_for_round(round)
-                    .is_ok_and(|committee| committee.is_committee_member(validator_address))
+                self.ledger.get_committee_lookback_for_round(round).is_ok_and(|committee| matches(&committee))
             }),
             Err(_) => false,
         }
+    }
+
+    fn accepts_peer_identity(&self, listener_addr: SocketAddr, identity: &ValidatorIdentity<N>) -> bool {
+        if let ValidatorIdentity::Legacy(address) = identity {
+            if self.matches_recent_committee(|committee| committee.t_members().contains_key(address)) {
+                return false;
+            }
+            if bootstrap_peers::<N>(self.is_dev()).contains(&listener_addr) {
+                return true;
+            }
+        }
+        self.matches_recent_committee(|committee| committee.contains_validator_identity(identity).unwrap_or(false))
+    }
+
+    pub(crate) fn supports_validator_proofs(&self) -> bool {
+        cfg!(feature = "dev-network") && self.dev().is_some() && N::CREDITS_T_STAKING_HEIGHT.is_some()
     }
 
     /// Returns the list of connected addresses.
@@ -730,6 +773,14 @@ impl<N: Network> Gateway<N> {
                 Ok(true)
             }
             Event::BatchSignature(batch_signature) => {
+                ensure!(
+                    batch_signature.signature.as_legacy().is_some()
+                        || (self.supports_validator_proofs()
+                            && self
+                                .get_connected_peer(peer_ip)
+                                .is_some_and(|peer| peer.version >= VALIDATOR_PROOF_VERSION)),
+                    "Transparent endorsement requires a devnet validator connection"
+                );
                 // Send the batch signature to the primary.
                 let _ = self.primary_sender().tx_batch_signature.send((peer_ip, batch_signature)).await;
                 Ok(true)
@@ -1864,8 +1915,11 @@ impl<N: Network> Gateway<N> {
         };
 
         let mut noise = NoiseSession::new(stream, Role::Initiator)?;
-        let our_info =
-            PeerInfo::new(self.local_ip().port(), self.account.address(), restrictions_id, self.snarkos_sha());
+        let mut our_info =
+            PeerInfo::new(self.local_ip().port(), self.validator_address(), restrictions_id, self.snarkos_sha());
+        if self.supports_validator_proofs() {
+            our_info.version = VALIDATOR_DEFERRED_PROOF_VERSION;
+        }
 
         /* Message 1: announce ourselves in the clear, so the responder can turn us away cheaply. */
 
@@ -1878,8 +1932,13 @@ impl<N: Network> Gateway<N> {
 
         /* Message 2: receive the responder's metadata, which deliberately carries no signature. */
 
+        let peer_metadata = noise.recv().await?;
         let ResponderInfo { info: peer_info, trailer: peer_trailer } =
-            decode_responder_info(our_info.version, peer_addr, &noise.recv().await?)?;
+            decode_responder_info(our_info.version, peer_addr, &peer_metadata)?;
+        let validator_proof = self.supports_validator_proofs() && peer_info.version >= VALIDATOR_PROOF_VERSION;
+        if self.account.is_transparent() && !validator_proof {
+            return Err(DisconnectReason::OutdatedClientVersion.into_connect_error(peer_addr));
+        }
 
         // The handshake hash at this point already commits to both ephemeral keys, the responder's
         // static key and every payload exchanged so far, so a signature over it is only valid for
@@ -1897,6 +1956,7 @@ impl<N: Network> Gateway<N> {
         // is not a peer that has legitimately moved.
         if let Some(expected) = expected_address
             && peer_info.address != expected
+            && !validator_proof
         {
             warn!("{CONTEXT} Dropping '{peer_addr}': expected validator {expected}, got {}", peer_info.address);
             return Err(DisconnectReason::InvalidChallengeResponse.into_connect_error(peer_addr));
@@ -1904,40 +1964,94 @@ impl<N: Network> Gateway<N> {
 
         /* Message 3: disclose ourselves and prove that we own the Aleo address we claim. */
 
-        let Ok(our_signature) = self.account.sign_bytes(&binding, &mut rand::rng()) else {
-            return Err(ConnectError::other(anyhow!("Failed to sign the handshake binding")));
-        };
         let schedule = ConsensusSchedule::of::<N>();
-        let our_message =
-            encode_initiator_info(peer_info.version, our_info, schedule, genesis_hash, Data::Object(our_signature))?;
+        let mut deferred_proof = None;
+        let our_message = if self.account.is_transparent() {
+            let metadata = encode_responder_info(peer_info.version, our_info, schedule, genesis_hash)?;
+            let proof = self.sign_validator_proof(genesis_hash, &binding, &metadata)?;
+            let mut message = VALIDATOR_INITIATOR_PROOF.to_vec();
+            u16::try_from(metadata.len())
+                .map_err(ConnectError::other)?
+                .write_le(&mut message)
+                .map_err(ConnectError::other)?;
+            message.extend_from_slice(&metadata);
+            if message.len() + proof.len() <= MAX_HANDSHAKE_PAYLOAD_LEN {
+                message.extend_from_slice(&proof);
+            } else if peer_info.version >= VALIDATOR_DEFERRED_PROOF_VERSION {
+                deferred_proof = Some(proof);
+            } else {
+                return Err(DisconnectReason::OutdatedClientVersion.into_connect_error(peer_addr));
+            }
+            message
+        } else {
+            let our_signature = self.account().sign_bytes(&binding, &mut rand::rng()).map_err(ConnectError::other)?;
+            encode_initiator_info(peer_info.version, our_info, schedule, genesis_hash, Data::Object(our_signature))?
+        };
         noise.send(&our_message).await?;
 
         // Capture the binding for the responder's proof before the hash becomes unavailable; it
         // additionally commits to our static key and to the message we have just sent.
         let peer_binding = binding_message(HANDSHAKE_DOMAIN, Role::Responder, &noise.handshake_hash()?);
 
-        /* Message 4: receive the responder's verdict. */
+        /* Transport: send any deferred proof and receive the responder's verdict. */
 
         let mut noise = noise.into_transport_mode()?;
-        let verdict = decode_payload::<ResponderProof<N>>(peer_addr, &noise.recv().await?)?;
+        if let Some(proof) = deferred_proof {
+            noise.send(&proof).await?;
+        }
+        let verdict = if validator_proof {
+            noise.recv_bounded(MAX_VALIDATOR_AUTH_FRAME_LEN).await?
+        } else {
+            noise.recv().await?
+        };
 
         // The pattern is over, so the stream goes back to the connection. The responder considers the
         // handshake done the moment it sent this message and is free to start sending events while we
         // are still verifying below; those bytes wait on the socket for the event codec.
         finish_noise_handshake(noise);
 
-        let peer_signature = match verdict {
-            ResponderProof::Accepted { signature } => signature,
-            ResponderProof::Rejected { reason } => {
-                warn!("{CONTEXT} '{peer_addr}' rejected the handshake with reason \"{reason}\"");
+        if validator_proof && let Some(proof) = verdict.strip_prefix(&[VALIDATOR_RESPONDER_PROOF]) {
+            let listener = SocketAddr::new(peer_addr.ip(), peer_info.listener_port);
+            let transport = self
+                .verify_validator_proof(
+                    listener,
+                    peer_info.address,
+                    genesis_hash,
+                    peer_binding,
+                    peer_metadata,
+                    proof.to_vec(),
+                )
+                .await
+                .map_err(|reason| reason.into_connect_error(peer_addr))?;
+            // A node that previously authenticated as the legacy account can keep that
+            // transport key when it switches to a transparent validator.
+            if expected_address.is_some_and(|expected| expected != peer_info.address && expected != transport) {
+                return Err(DisconnectReason::InvalidChallengeResponse.into_connect_error(peer_addr));
+            }
+        } else {
+            let peer_signature = match decode_payload::<ResponderProof<N>>(peer_addr, &verdict)? {
+                ResponderProof::Accepted { signature } => {
+                    if expected_address.is_some_and(|expected| expected != peer_info.address) {
+                        return Err(DisconnectReason::InvalidChallengeResponse.into_connect_error(peer_addr));
+                    }
+                    let listener = SocketAddr::new(peer_addr.ip(), peer_info.listener_port);
+                    if self.supports_validator_proofs()
+                        && !self.accepts_peer_identity(listener, &ValidatorIdentity::Legacy(peer_info.address))
+                    {
+                        return Err(DisconnectReason::UnauthorizedValidator.into_connect_error(peer_addr));
+                    }
+                    signature
+                }
+                ResponderProof::Rejected { reason } => {
+                    warn!("{CONTEXT} '{peer_addr}' rejected the handshake with reason \"{reason}\"");
+                    return Err(reason.into_connect_error(peer_addr));
+                }
+            };
+            if let Some(reason) =
+                verify_binding_signature(peer_addr, peer_signature, peer_info.address, &peer_binding).await
+            {
                 return Err(reason.into_connect_error(peer_addr));
             }
-        };
-
-        if let Some(reason) =
-            verify_binding_signature(peer_addr, peer_signature, peer_info.address, &peer_binding).await
-        {
-            return Err(reason.into_connect_error(peer_addr));
         }
 
         Ok((peer_info, peer_trailer.schedule, connecting))
@@ -1967,6 +2081,10 @@ impl<N: Network> Gateway<N> {
         // to.
         let pending = PendingSession::accept(stream).await?;
         let hint: HandshakeHint<N> = decode_payload(peer_addr, pending.first_payload()?)?;
+        let validator_proof = self.supports_validator_proofs() && hint.version >= VALIDATOR_PROOF_VERSION;
+        if self.account.is_transparent() && !validator_proof {
+            return Err(DisconnectReason::OutdatedClientVersion.into_connect_error(peer_addr));
+        }
         let listener_addr = SocketAddr::new(peer_addr.ip(), hint.listener_port);
 
         // Turn the peer away before performing any Diffie-Hellman if we already know we do not want
@@ -1989,9 +2107,13 @@ impl<N: Network> Gateway<N> {
         // The peer has passed every free check, so it is now worth deriving keys for.
         let mut noise = pending.into_session()?;
 
-        let our_info =
-            PeerInfo::new(self.local_ip().port(), self.account.address(), restrictions_id, self.snarkos_sha());
-        noise.send(&encode_responder_info(hint.version, our_info, ConsensusSchedule::of::<N>(), genesis_hash)?).await?;
+        let mut our_info =
+            PeerInfo::new(self.local_ip().port(), self.validator_address(), restrictions_id, self.snarkos_sha());
+        if validator_proof {
+            our_info.version = hint.version.min(VALIDATOR_DEFERRED_PROOF_VERSION);
+        }
+        let metadata = encode_responder_info(hint.version, our_info, ConsensusSchedule::of::<N>(), genesis_hash)?;
+        noise.send(&metadata).await?;
 
         // The binding the initiator is expected to have signed.
         let peer_binding = binding_message(HANDSHAKE_DOMAIN, Role::Initiator, &noise.handshake_hash()?);
@@ -2005,16 +2127,25 @@ impl<N: Network> Gateway<N> {
         let binding = binding_message(HANDSHAKE_DOMAIN, Role::Responder, &noise.handshake_hash()?);
         let mut noise = noise.into_transport_mode()?;
 
-        let InitiatorInfo { info: peer_info, signature: peer_signature, trailer: peer_trailer } =
-            match decode_initiator_info(our_info.version, peer_addr, &message_3) {
-                Ok(initiator_info) => initiator_info,
-                Err(error) => {
-                    warn!("{CONTEXT} Handshake with '{peer_addr}' failed ({error})");
-                    return Err(self
-                        .reject_noise_handshake(peer_addr, noise, DisconnectReason::ProtocolViolation)
-                        .await);
-                }
-            };
+        let decoded = if validator_proof && let Some(payload) = message_3.strip_prefix(&VALIDATOR_INITIATOR_PROOF) {
+            validator_proof::split_initiator_payload(payload).map_err(ConnectError::other).and_then(
+                |(peer_metadata, proof)| {
+                    let ResponderInfo { info, trailer } =
+                        decode_responder_info(our_info.version, peer_addr, peer_metadata)?;
+                    Ok((info, trailer, InitiatorBinding::Transparent { metadata: peer_metadata, proof }))
+                },
+            )
+        } else {
+            decode_initiator_info(our_info.version, peer_addr, &message_3)
+                .map(|InitiatorInfo { info, signature, trailer }| (info, trailer, InitiatorBinding::Legacy(signature)))
+        };
+        let (peer_info, peer_trailer, proof) = match decoded {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                warn!("{CONTEXT} Handshake with '{peer_addr}' failed ({error})");
+                return Err(self.reject_noise_handshake(peer_addr, noise, DisconnectReason::ProtocolViolation).await);
+            }
+        };
 
         // The cleartext hint is a claim, not a fact: reject the peer if it does not match what it
         // has now authenticated, as otherwise the hint would be a way to bypass the checks above.
@@ -2032,19 +2163,53 @@ impl<N: Network> Gateway<N> {
             return Err(self.reject_noise_handshake(peer_addr, noise, reason).await);
         }
 
-        /* Message 4: having checked the peer over, verify its proof and produce our own. */
+        /* Transport: verify the initiator's proof before sending the verdict. */
 
-        if let Some(reason) =
-            verify_binding_signature(peer_addr, peer_signature, peer_info.address, &peer_binding).await
-        {
-            return Err(self.reject_noise_handshake(peer_addr, noise, reason).await);
+        match proof {
+            InitiatorBinding::Transparent { metadata, proof } => {
+                let proof = if proof.is_empty() && hint.version >= VALIDATOR_DEFERRED_PROOF_VERSION {
+                    noise.recv_bounded(MAX_VALIDATOR_AUTH_FRAME_LEN).await?
+                } else {
+                    proof.to_vec()
+                };
+                if let Err(reason) = self
+                    .verify_validator_proof(
+                        listener_addr,
+                        peer_info.address,
+                        genesis_hash,
+                        peer_binding,
+                        metadata.to_vec(),
+                        proof,
+                    )
+                    .await
+                {
+                    return Err(self.reject_noise_handshake(peer_addr, noise, reason).await);
+                }
+            }
+            InitiatorBinding::Legacy(peer_signature) => {
+                if self.supports_validator_proofs()
+                    && !self.accepts_peer_identity(listener_addr, &ValidatorIdentity::Legacy(peer_info.address))
+                {
+                    return Err(self
+                        .reject_noise_handshake(peer_addr, noise, DisconnectReason::UnauthorizedValidator)
+                        .await);
+                }
+                if let Some(reason) =
+                    verify_binding_signature(peer_addr, peer_signature, peer_info.address, &peer_binding).await
+                {
+                    return Err(self.reject_noise_handshake(peer_addr, noise, reason).await);
+                }
+            }
         }
-
-        let Ok(our_signature) = self.account.sign_bytes(&binding, &mut rand::rng()) else {
-            return Err(ConnectError::other(anyhow!("Failed to sign the handshake binding")));
+        let accepted = if self.account.is_transparent() {
+            let mut accepted = vec![VALIDATOR_RESPONDER_PROOF];
+            accepted.extend(self.sign_validator_proof(genesis_hash, &binding, &metadata)?);
+            accepted
+        } else {
+            let our_signature = self.account().sign_bytes(&binding, &mut rand::rng()).map_err(ConnectError::other)?;
+            encode_payload(&ResponderProof::Accepted { signature: Data::Object(our_signature) })?
         };
-        noise.send(&encode_payload(&ResponderProof::Accepted { signature: Data::Object(our_signature) })?).await?;
-
+        noise.send(&accepted).await?;
         finish_noise_handshake(noise);
 
         Ok((peer_info, peer_trailer.schedule, connecting))

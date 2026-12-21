@@ -84,20 +84,20 @@ macro_rules! expect_handshake_msg {
         };
 
         // Match the expected message type with its expected size or peer type indicator.
-        match $msg_ty {
-            HandshakeMessageKind::ChallengeRequest
-                if matches!(message, MessageOrEvent::Message(Message::ChallengeRequest(_))) =>
+        match ($msg_ty, message) {
+            (HandshakeMessageKind::ChallengeRequest, MessageOrEvent::Message(message))
+                if matches!(message.as_ref(), Message::ChallengeRequest(_)) =>
             {
                 trace!("Received a '{}' from '{}'", stringify!($msg_ty), $peer_addr);
                 message
             }
-            HandshakeMessageKind::ChallengeResponse
-                if matches!(message, MessageOrEvent::Message(Message::ChallengeResponse(_))) =>
+            (HandshakeMessageKind::ChallengeResponse, MessageOrEvent::Message(message))
+                if matches!(message.as_ref(), Message::ChallengeResponse(_)) =>
             {
                 trace!("Received a '{}' from '{}'", stringify!($msg_ty), $peer_addr);
                 message
             }
-            _ => {
+            (_, message) => {
                 let msg_name = match message {
                     MessageOrEvent::Message(message) => format!("message {}", message.name()),
                     MessageOrEvent::Event(event) => format!("event {}", event.name()),
@@ -349,7 +349,7 @@ impl<N: Network> BootstrapClient<N> {
         /* Step 1: Receive the challenge request. */
 
         let peer_request = expect_handshake_msg!(HandshakeMessageKind::ChallengeRequest, framed, peer_addr);
-        let MessageOrEvent::Message(Message::ChallengeRequest(peer_request)) = peer_request else {
+        let Message::ChallengeRequest(peer_request) = *peer_request else {
             unreachable!("expect_handshake_msg only returns a router challenge request");
         };
 
@@ -395,7 +395,7 @@ impl<N: Network> BootstrapClient<N> {
         /* Step 3: Receive the challenge response. */
 
         let peer_response = expect_handshake_msg!(HandshakeMessageKind::ChallengeResponse, framed, peer_addr);
-        let MessageOrEvent::Message(Message::ChallengeResponse(peer_response)) = peer_response else {
+        let Message::ChallengeResponse(peer_response) = *peer_response else {
             unreachable!("expect_handshake_msg only returns a router challenge response");
         };
         if !self.verify_challenge_response(peer_addr, peer_request.address, our_nonce, &peer_response).await {

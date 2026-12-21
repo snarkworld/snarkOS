@@ -25,10 +25,12 @@ use crate::{
     PRIMARY_PING_INTERVAL,
     Sync,
     Transport,
+    ValidatorAccount,
     WORKER_PING_INTERVAL,
     Worker,
     events::{BatchPropose, BatchSignature, Event},
     helpers::{
+        CachedEndorsement,
         PrimaryReceiver,
         PrimarySender,
         Proposal,
@@ -50,6 +52,7 @@ use crate::{
     sync::SyncCallback,
 };
 
+#[cfg(test)]
 use snarkos_account::Account;
 use snarkos_node_bft_events::PrimaryPing;
 use snarkos_node_bft_ledger_service::{
@@ -73,15 +76,16 @@ use snarkos_utilities::{
 
 use snarkvm::{
     console::{
+        account::ValidatorSignature,
         prelude::*,
         types::{Address, Field},
     },
     ledger::{
         block::Transaction,
+        committee::Committee,
         narwhal::{BatchCertificate, BatchHeader, Data, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
     },
-    prelude::Signature,
     utilities::flatten_error,
 };
 
@@ -114,11 +118,20 @@ pub enum ProposedBatchState<N: Network> {
     /// A batch is being proposed and awaiting signatures.
     Certifying(Box<Proposal<N>>),
     /// A batch has reached quorum and is being inserted into storage.
-    /// Carries the batch ID so late-arriving signatures can be recognized and silently dropped.
-    Certified(Field<N>),
+    /// The signed proposal remains available to the cache until storage contains the certificate.
+    Certified(Arc<Proposal<N>>),
 }
 
 impl<N: Network> ProposedBatchState<N> {
+    fn begin_certification(&mut self) -> Arc<Proposal<N>> {
+        let Self::Certifying(proposal) = std::mem::take(self) else {
+            unreachable!("Only a pending proposal can begin certification");
+        };
+        let proposal = Arc::from(proposal);
+        *self = Self::Certified(Arc::clone(&proposal));
+        proposal
+    }
+
     /// Returns `true` if the primary has no active batch proposal.
     pub fn is_none(&self) -> bool {
         matches!(self, Self::None)
@@ -237,7 +250,7 @@ impl<N: Network> Primary<N> {
     /// Initializes a new primary instance.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        account: Account<N>,
+        account: impl Into<ValidatorAccount<N>>,
         storage: Storage<N>,
         ledger: Arc<dyn LedgerService<N>>,
         block_sync: Arc<BlockSync<N>>,
@@ -261,6 +274,16 @@ impl<N: Network> Primary<N> {
         )?;
         // Initialize the sync module.
         let sync = Sync::new(gateway.clone(), storage.clone(), ledger.clone(), block_sync);
+
+        // Equivocation records are scoped to a validator key, including across a transport
+        // account's handoff from a legacy validator to a transparent validator.
+        let node_data_dir = if gateway.validator_account().is_transparent() {
+            NodeDataDir::new(
+                node_data_dir.path().join("validator-proposals").join(gateway.validator_address().to_string()),
+            )
+        } else {
+            node_data_dir
+        };
 
         // Initialize the primary instance.
         Ok(Self {
@@ -294,11 +317,40 @@ impl<N: Network> Primary<N> {
         // Fetch the signed proposals from the file system if it exists.
         match ProposalCache::<N>::exists(&self.node_data_dir) {
             // If the proposal cache exists, then process the proposal cache.
-            true => match ProposalCache::<N>::load(self.gateway.account().address(), &self.node_data_dir) {
+            true => match ProposalCache::<N>::load(self.gateway.validator_address(), &self.node_data_dir) {
                 Ok(proposal_cache) => {
                     // Extract the proposal and signed proposals.
                     let (latest_certificate_round, proposed_batch, signed_proposals, pending_certificates) =
                         proposal_cache.into();
+
+                    let local_identity = self.gateway.validator_account().identity();
+                    if let Some(proposal) = &proposed_batch {
+                        ensure!(
+                            &proposal.batch_header().author_identity() == local_identity,
+                            "Cached proposal does not match the local validator identity"
+                        );
+                        if proposal.needs_genesis() || self.gateway.supports_validator_proofs() {
+                            let committee = self.ledger.get_committee_lookback_for_round(proposal.round())?;
+                            proposal.validate(&committee, self.signing_genesis(proposal.needs_genesis())?)?;
+                        }
+                    }
+                    for (author, (round, batch_id, vote)) in signed_proposals.iter() {
+                        if let Some(header) = vote.header() {
+                            let committee = self.ledger.get_committee_lookback_for_round(*round)?;
+                            vote.validate(local_identity, &committee, header, self.signing_genesis(true)?)?;
+                        } else if self.gateway.supports_validator_proofs()
+                            && let CachedEndorsement::Legacy(signature) = vote
+                        {
+                            let committee = self.ledger.get_committee_lookback_for_round(*round)?;
+                            let signer = self.gateway.validator_address();
+                            ensure!(
+                                committee.is_legacy_signer(*author)
+                                    && committee.is_legacy_signer(signer)
+                                    && signature.verify(&signer, &[*batch_id]),
+                                "Cached legacy vote does not match the historical committee"
+                            );
+                        }
+                    }
 
                     *self.latest_proposal_timestamp.write().await = Some((latest_certificate_round, now()));
                     self.proposal_cache_lock.lock().await.0 = latest_certificate_round;
@@ -323,7 +375,14 @@ impl<N: Network> Primary<N> {
                             warn!("{}", &flatten_error(err));
                         }
                     }
-                    // Store the cache once more, as loading the pending certificates may have cleared the proposal.
+                    // A snapshot can contain both the proposal and its certificate if storage completed during the write.
+                    if self
+                        .storage
+                        .contains_certificate_in_round_from(latest_certificate_round, self.gateway.validator_address())
+                    {
+                        *self.proposed_batch.write() = ProposedBatchState::None;
+                    }
+                    // Store the restored proposal and pending certificates.
                     if let Err(err) = self.store_proposal_cache(None).await {
                         error!("{}", flatten_error(err));
                     }
@@ -333,6 +392,16 @@ impl<N: Network> Primary<N> {
             },
             // If the proposal cache does not exist, then return early.
             false => Ok(()),
+        }
+    }
+
+    /// Legacy signatures omit the genesis hash.
+    fn signing_genesis(&self, required: bool) -> Result<N::BlockHash> {
+        if required {
+            ensure!(self.gateway.supports_validator_proofs(), "Transparent consensus requires dev mode");
+            self.ledger.get_block_hash(0)
+        } else {
+            Ok(Default::default())
         }
     }
 
@@ -556,82 +625,48 @@ impl<N: Network> Primary<N> {
         }
 
         // If there is a batch being proposed or certified already, handle accordingly.
-        match &*self.proposed_batch.read() {
-            ProposedBatchState::Certifying(proposal) => {
-                // Ensure that the storage is caught up to the proposal before proceeding to rebroadcast this.
-                if round < proposal.round()
-                    || proposal
-                        .batch_header()
-                        .previous_certificate_ids()
-                        .iter()
-                        .any(|id| !self.storage.contains_certificate(*id))
-                {
-                    warn!(
-                        "Cannot propose a batch for round {} - the current storage (round {round}) is not caught up to the proposed batch.",
-                        proposal.round(),
-                    );
-                    return Ok(false);
-                }
-                // Resends are only useful while the proposal's round is ongoing.
-                // Note: if the round is over, the previous resends are already cancelled, as they are scoped to it.
-                let round_token = self.storage.round_cancellation_token(proposal.round());
-                if round_token.is_cancelled() {
-                    debug!("Not resending batch proposal for round {} (round is over)", proposal.round());
-                    return Ok(false);
-                }
-                // Retrieve the committee lookback for the proposal's round.
-                let committee_lookback = self.ledger.get_committee_lookback_for_round(proposal.round())?;
-                // Construct the event, and serialize the batch header once for all non-signers, rather than
-                // once per peer in `Transport::send`.
-                // Note: this is done inline, as the proposed batch lock is held (so it can't be awaited on),
-                // and serializing a batch header is cheap.
-                let mut event = Event::BatchPropose(proposal.batch_header().clone().into());
-                if let Err(err) = event.serialize_payload() {
-                    error!("Unable to serialize the batch proposal for round {} - {err}", proposal.round());
-                    return Ok(false);
-                }
-                // Supersede the previous recheck's resends, now that their replacements are about to be spawned.
-                // Note: this is done after the fallible steps above, so a failure keeps the previous resends alive.
-                let token = round_token.child_token();
-                std::mem::replace(&mut *self.resend_token.lock(), token.clone()).cancel();
-                // Iterate through the non-signers.
-                for address in proposal.nonsigners(&committee_lookback) {
-                    // Resolve the address to the peer IP.
-                    match self.gateway.resolver().read().get_peer_ip_for_address(address) {
-                        // Resend the batch proposal to the validator for signing.
-                        Some(peer_ip) => {
-                            let (gateway, event_, round, token) =
-                                (self.gateway.clone(), event.clone(), proposal.round(), token.clone());
-                            self.spawn(async move {
-                                debug!("Resending batch proposal for round {round} to peer '{peer_ip}'");
-                                // Resend the batch proposal to the peer, unless the round ends first.
-                                tokio::select! {
-                                    biased;
-                                    _ = token.cancelled() => {
-                                        debug!("Stopped resending batch proposal for round {round} to peer '{peer_ip}' (superseded or round is over)");
-                                    }
-                                    result = gateway.send(peer_ip, event_) => {
-                                        if result.is_none() {
-                                            warn!("Failed to resend batch proposal for round {round} to peer '{peer_ip}'");
-                                        }
-                                    }
-                                }
-                            });
-                        }
-                        None => continue,
+        let resumed_proposal = {
+            let mut proposed_batch = self.proposed_batch.write();
+            match &*proposed_batch {
+                ProposedBatchState::Certifying(proposal) => {
+                    // Ensure that the storage is caught up to the proposal before resuming it.
+                    if round < proposal.round()
+                        || proposal
+                            .batch_header()
+                            .previous_certificate_ids()
+                            .iter()
+                            .any(|id| !self.storage.contains_certificate(*id))
+                    {
+                        warn!(
+                            "Cannot propose a batch for round {} - the current storage (round {round}) is not caught up to the proposed batch.",
+                            proposal.round(),
+                        );
+                        return Ok(false);
                     }
+                    let round_token = self.storage.round_cancellation_token(proposal.round());
+                    if round_token.is_cancelled() {
+                        debug!("Not resuming batch proposal for round {} (round is over)", proposal.round());
+                        return Ok(false);
+                    }
+                    let committee = self.ledger.get_committee_lookback_for_round(proposal.round())?;
+                    if !proposal.is_quorum_threshold_reached(&committee) {
+                        self.resend_batch_proposal(proposal, &committee, round_token);
+                        return Ok(false);
+                    }
+                    // The cache can already contain quorum after an interrupted certificate insertion.
+                    Some(proposed_batch.begin_certification())
                 }
-                debug!("Proposed batch for round {} is still valid", proposal.round());
-                return Ok(false);
+                ProposedBatchState::Certified(_) => {
+                    debug!("Cannot propose a batch for round {round} - a batch is currently being certified");
+                    return Ok(false);
+                }
+                ProposedBatchState::None => None,
             }
-            // A batch is being certified; wait until it completes before proposing another.
-            ProposedBatchState::Certified(_) => {
-                debug!("Cannot propose a batch for round {round} - a batch is currently being certified");
-                return Ok(false);
-            }
-            ProposedBatchState::None => {
-                // No batch in progress, so it is save to propose a new one.
-            }
+        };
+        if let Some(proposal) = resumed_proposal {
+            drop(lock_guard);
+            self.finish_certifying_batch(&proposal).await?;
+            return Ok(false);
         }
 
         #[cfg(feature = "metrics")]
@@ -645,7 +680,7 @@ impl<N: Network> Primary<N> {
         }
 
         // Ensure the primary has not proposed a batch for this round before.
-        if self.storage.contains_certificate_in_round_from(round, self.gateway.account().address()) {
+        if self.storage.contains_certificate_in_round_from(round, self.gateway.validator_address()) {
             // If a BFT sender was provided, attempt to advance the current round.
             if let Some(cb) = self.primary_callback.upgrade() {
                 match cb.try_advance_to_next_round(self.current_round()) {
@@ -671,12 +706,17 @@ impl<N: Network> Primary<N> {
 
         // Retrieve the committee to check against.
         let committee_lookback = self.ledger.get_committee_lookback_for_round(round)?;
+        if !committee_lookback.contains_validator_identity(self.gateway.validator_account().identity())? {
+            return Ok(false);
+        }
+        let signer = self.gateway.validator_account().signer();
+        let genesis = self.signing_genesis(self.gateway.validator_account().is_transparent())?;
         // Check if the primary is connected to enough validators to reach quorum threshold.
         {
             // Retrieve the connected validator addresses.
             let mut connected_validators = self.gateway.connected_addresses();
             // Append the primary to the set.
-            connected_validators.insert(self.gateway.account().address());
+            connected_validators.insert(self.gateway.validator_address());
             // If quorum threshold is not reached, return early.
             if !committee_lookback.is_quorum_threshold_reached(&connected_validators) {
                 debug!(
@@ -915,8 +955,6 @@ impl<N: Network> Primary<N> {
 
         // Update the latest proposed round and timestamp.
         *lock_guard = Some((round, current_timestamp));
-        // Retrieve the private key.
-        let private_key = *self.gateway.account().private_key();
         // Retrieve the committee ID.
         let committee_id = committee_lookback.id();
         // Prepare the transmission IDs.
@@ -924,8 +962,9 @@ impl<N: Network> Primary<N> {
         // Prepare the previous batch certificate IDs.
         let previous_certificate_ids = previous_certificates.into_iter().map(|c| c.id()).collect();
         // Sign the batch header and construct the proposal.
-        let (batch_header, proposal) = spawn_blocking!(BatchHeader::new(
-            &private_key,
+        let (batch_header, proposal) = spawn_blocking!(BatchHeader::new_with_signer(
+            &signer,
+            genesis,
             round,
             current_timestamp,
             committee_id,
@@ -1022,7 +1061,7 @@ impl<N: Network> Primary<N> {
             bail!("Malicious peer - proposed batch from a non-committee member ({batch_author})");
         }
         // Ensure the batch proposal is not from the current primary.
-        if self.gateway.account().address() == batch_author {
+        if self.gateway.validator_address() == batch_author {
             bail!("Invalid peer - proposed batch from myself ({batch_author})");
         }
 
@@ -1031,7 +1070,8 @@ impl<N: Network> Primary<N> {
         // state root from one side of the fork will be aborted on the other
         // side of the fork. This leads to a different view of stake and
         // therefore a different view of the committee ID.
-        let expected_committee_id = self.ledger.get_committee_lookback_for_round(batch_round)?.id();
+        let committee = self.ledger.get_committee_lookback_for_round(batch_round)?;
+        let expected_committee_id = committee.id();
         if expected_committee_id != batch_header.committee_id() {
             // Proceed to disconnect the validator.
             self.gateway.disconnect(peer_ip);
@@ -1041,12 +1081,27 @@ impl<N: Network> Primary<N> {
             );
         }
 
+        ensure!(
+            committee.contains_validator_identity(&batch_header.author_identity())?,
+            "Batch author is not a historical committee member"
+        );
+        let local_identity = self.gateway.validator_account().identity();
+        if !committee.contains_validator_identity(local_identity)? {
+            return Ok(());
+        }
+        let genesis = self.signing_genesis(
+            batch_header.genesis_hash().is_some() || self.gateway.validator_account().is_transparent(),
+        )?;
+        if let Some(claimed_genesis) = batch_header.genesis_hash() {
+            ensure!(claimed_genesis == genesis, "Batch proposal is for a different genesis");
+        }
+
         // Retrieve the cached round and batch ID for this validator.
         // Note: the read guard is dropped here, as the resend path below awaits.
-        let cached_signed_proposal = self.signed_proposals.read().get(&batch_author).copied();
+        let cached_signed_proposal = self.signed_proposals.read().get(&batch_author).cloned();
         // Read after the entry, so this covers the change that cached it.
         let generation = self.proposal_cache_generation.load(Ordering::SeqCst);
-        if let Some((signed_round, signed_batch_id, signature)) = cached_signed_proposal {
+        if let Some((signed_round, signed_batch_id, vote)) = cached_signed_proposal {
             // If the signed round is ahead of the peer's batch round, do not sign the proposal.
             // Note: while this may be valid behavior, additional formal analysis and testing will need to be done before allowing it.
             if signed_round > batch_header.round() {
@@ -1063,6 +1118,8 @@ impl<N: Network> Primary<N> {
             // If the round and batch ID matches, then skip signing the batch a second time.
             // Instead, rebroadcast the cached signature to the peer.
             if signed_round == batch_header.round() && signed_batch_id == batch_header.batch_id() {
+                vote.validate(local_identity, &committee, &batch_header, genesis)?;
+                let signature = vote.signature();
                 // Persist the proposal cache before resending, as the handler that cached this signature
                 // may not have persisted it yet. This writes only if the signature is not on disk yet.
                 self.store_proposal_cache(Some(generation))
@@ -1071,7 +1128,7 @@ impl<N: Network> Primary<N> {
                 let gateway = self.gateway.clone();
                 self.spawn(async move {
                     debug!("Resending a signature for a batch in round {batch_round} from '{peer_ip}'");
-                    let event = Event::BatchSignature(BatchSignature::new(batch_header.batch_id(), signature));
+                    let event = Event::BatchSignature(BatchSignature { batch_id: batch_header.batch_id(), signature });
                     // Resend the batch signature to the peer.
                     if gateway.send(peer_ip, event).await.is_none() {
                         warn!("Failed to resend a signature for a batch in round {batch_round} to '{peer_ip}'");
@@ -1167,16 +1224,17 @@ impl<N: Network> Primary<N> {
 
         // Retrieve the batch ID.
         let batch_id = batch_header.batch_id();
-        // Sign the batch ID.
-        let account = self.gateway.account().clone();
-        let signature = spawn_blocking!(account.sign(&[batch_id], &mut rand::rng()))?;
+        let signer = self.gateway.validator_account().signer();
+        let header = batch_header.clone();
+        let signature = spawn_blocking!(header.sign_endorsement(&signer, genesis, &mut rand::rng()))?;
+        let vote = CachedEndorsement::new(batch_header, signature.clone(), !committee.t_members().is_empty());
 
         // Ensure the proposal has not already been signed.
         //
         // Note: Due to the need to sync the batch header with the peer, it is possible
         // for the primary to receive the same 'BatchPropose' event again, whereby only
         // one instance of this handler should sign the batch. This check guarantees this.
-        if !self.cache_signed_proposal(batch_author, batch_round, batch_id, signature) {
+        if !self.cache_signed_proposal(batch_author, batch_round, batch_id, vote) {
             return Ok(());
         }
         // Read after caching, so this covers the change that cached the signature.
@@ -1187,7 +1245,7 @@ impl<N: Network> Primary<N> {
         // Broadcast the signature back to the validator.
         let self_ = self.clone();
         self.spawn(async move {
-            let event = Event::BatchSignature(BatchSignature::new(batch_id, signature));
+            let event = Event::BatchSignature(BatchSignature { batch_id, signature });
             // Send the batch signature to the peer.
             if self_.gateway.send(peer_ip, event).await.is_some() {
                 debug!("Signed a batch for round {batch_round} from '{peer_ip}'");
@@ -1219,7 +1277,7 @@ impl<N: Network> Primary<N> {
         batch_author: Address<N>,
         batch_round: u64,
         batch_id: Field<N>,
-        signature: Signature<N>,
+        vote: CachedEndorsement<N>,
     ) -> bool {
         match self.signed_proposals.write().0.entry(batch_author) {
             std::collections::hash_map::Entry::Occupied(mut entry) => {
@@ -1227,7 +1285,7 @@ impl<N: Network> Primary<N> {
                 if entry.get().0 >= batch_round {
                     return false;
                 }
-                entry.insert((batch_round, batch_id, signature));
+                entry.insert((batch_round, batch_id, vote));
                 // Bump under the write lock, so a reader that sees the entry also sees the bump.
                 self.proposal_cache_generation.fetch_add(1, Ordering::SeqCst);
                 true
@@ -1235,7 +1293,7 @@ impl<N: Network> Primary<N> {
             // If the validator has not signed a batch before, then continue.
             std::collections::hash_map::Entry::Vacant(entry) => {
                 // Cache the round, batch ID, and signature for this validator.
-                entry.insert((batch_round, batch_id, signature));
+                entry.insert((batch_round, batch_id, vote));
                 self.proposal_cache_generation.fetch_add(1, Ordering::SeqCst);
                 true
             }
@@ -1249,7 +1307,7 @@ impl<N: Network> Primary<N> {
     /// error path.
     ///
     /// # Returns
-    /// * `(Ok(Some(proposal)), Certified(id))` — quorum reached; caller should certify.
+    /// * `(Ok(Some(proposal)), Certified(proposal))` — quorum reached; caller should certify.
     /// * `(Ok(None), <restored state>)` — signature accepted or silently dropped; nothing to do.
     /// * `(Err(e), <restored state>)` — signature rejected; caller should propagate the error.
     fn add_signature_to_batch(
@@ -1257,8 +1315,8 @@ impl<N: Network> Primary<N> {
         state: ProposedBatchState<N>,
         peer_ip: SocketAddr,
         batch_id: Field<N>,
-        signature: Signature<N>,
-    ) -> (Result<Option<Proposal<N>>>, ProposedBatchState<N>) {
+        signature: ValidatorSignature<N>,
+    ) -> (Result<Option<Arc<Proposal<N>>>>, ProposedBatchState<N>) {
         match state {
             ProposedBatchState::Certifying(mut proposal) if proposal.batch_id() == batch_id => {
                 // This signature is for our currently active proposal.
@@ -1268,7 +1326,10 @@ impl<N: Network> Primary<N> {
                     let Some(signer) = self.gateway.resolve_to_aleo_addr(peer_ip) else {
                         bail!("Signature is from a disconnected validator");
                     };
-                    let new_signature = proposal.add_signature(signer, signature, &committee_lookback)?;
+                    let genesis = self.signing_genesis(
+                        proposal.batch_header().genesis_hash().is_some() || signature.as_legacy().is_none(),
+                    )?;
+                    let new_signature = proposal.add_signature(signer, signature, &committee_lookback, genesis)?;
                     if new_signature {
                         info!("Received a batch signature for round {} from '{peer_ip}'", proposal.round());
                         Ok(proposal.is_quorum_threshold_reached(&committee_lookback))
@@ -1283,8 +1344,9 @@ impl<N: Network> Primary<N> {
                 })();
                 match inner {
                     Ok(true) => {
-                        let certified_id = proposal.batch_id();
-                        (Ok(Some(*proposal)), ProposedBatchState::Certified(certified_id))
+                        let mut state = ProposedBatchState::Certifying(proposal);
+                        let proposal = state.begin_certification();
+                        (Ok(Some(proposal)), state)
                     }
                     Ok(false) => (Ok(None), ProposedBatchState::Certifying(proposal)),
                     Err(e) => (Err(e), ProposedBatchState::Certifying(proposal)),
@@ -1308,15 +1370,15 @@ impl<N: Network> Primary<N> {
                     )
                 }
             }
-            ProposedBatchState::Certified(id) if id == batch_id => {
+            ProposedBatchState::Certified(proposal) if proposal.batch_id() == batch_id => {
                 // Quorum already reached; late-arriving signature is harmless.
                 debug!(
                     "Skipping batch signature from {peer_ip} for batch '{batch_id}' - \
                         already received sufficient signatures"
                 );
-                (Ok(None), ProposedBatchState::Certified(id))
+                (Ok(None), ProposedBatchState::Certified(proposal))
             }
-            ProposedBatchState::Certified(id) => {
+            ProposedBatchState::Certified(proposal) => {
                 let result = if self.storage.contains_batch(batch_id) {
                     // This is most likely not malicious, but could indicate connectivity issues.
                     warn!("Received signature for an older batch {batch_id}");
@@ -1325,7 +1387,7 @@ impl<N: Network> Primary<N> {
                     Err(anyhow!("Unknown batch ID '{batch_id}'"))
                 };
 
-                (result, ProposedBatchState::Certified(id))
+                (result, ProposedBatchState::Certified(proposal))
             }
             ProposedBatchState::None => {
                 let result = if self.storage.contains_batch(batch_id) {
@@ -1339,6 +1401,48 @@ impl<N: Network> Primary<N> {
                 (result, ProposedBatchState::None)
             }
         }
+    }
+
+    /// Resends an active proposal to the historical committee members that have not endorsed it.
+    fn resend_batch_proposal(&self, proposal: &Proposal<N>, committee: &Committee<N>, round_token: CancellationToken) {
+        // Serialize the batch header once for all recipients while holding the proposed batch lock.
+        let mut event = Event::BatchPropose(proposal.batch_header().clone().into());
+        if let Err(err) = event.serialize_payload() {
+            error!("Unable to serialize the batch proposal for round {} - {err}", proposal.round());
+            return;
+        }
+        // Supersede the previous recheck's resends, now that their replacements are about to be spawned.
+        // Note: this is done after the fallible steps above, so a failure keeps the previous resends alive.
+        let token = round_token.child_token();
+        std::mem::replace(&mut *self.resend_token.lock(), token.clone()).cancel();
+        // Iterate through the non-signers.
+        for address in proposal.nonsigners(committee) {
+            // Resolve the address to the peer IP.
+            match self.gateway.resolver().read().get_peer_ip_for_address(address) {
+                // Resend the batch proposal to the validator for signing.
+                Some(peer_ip) => {
+                    let (gateway, event_, round, token) =
+                        (self.gateway.clone(), event.clone(), proposal.round(), token.clone());
+                    self.spawn(async move {
+                        debug!("Resending batch proposal for round {round} to peer '{peer_ip}'");
+                        // Resend the batch proposal to the peer, unless the round ends first.
+                        tokio::select! {
+                            biased;
+                            _ = token.cancelled() => {
+                                debug!("Stopped resending batch proposal for round {round} to peer '{peer_ip}' (superseded or round is over)");
+                            }
+                            result = gateway.send(peer_ip, event_) => {
+                                if result.is_none() {
+                                    warn!("Failed to resend batch proposal for round {round} to peer '{peer_ip}'");
+                                }
+                            }
+                        }
+                    });
+                }
+                None => continue,
+            }
+        }
+        debug!("Proposed batch for round {} is still valid", proposal.round());
     }
 
     /// Processes a batch signature from a peer.
@@ -1361,7 +1465,7 @@ impl<N: Network> Primary<N> {
         let BatchSignature { batch_id, signature } = batch_signature;
 
         // Retrieve the signer.
-        let signer = signature.to_address();
+        let signer = signature.identity()?.committee_address()?;
 
         // Ensure the batch signature is signed by the validator.
         match self.gateway.resolve_to_aleo_addr(peer_ip) {
@@ -1376,36 +1480,46 @@ impl<N: Network> Primary<N> {
             None => bail!("Batch signature from a disconnected validator"),
         }
         // Ensure the batch signature is not from the current primary.
-        if self.gateway.account().address() == signer {
+        if self.gateway.validator_address() == signer {
             bail!("Invalid peer - received a batch signature from myself ({signer})");
         }
 
         let self_ = self.clone();
-        let Some(proposal) = spawn_blocking!({
+        let (proposal, persist) = spawn_blocking!({
             // Acquire the write lock.
             let mut proposed_batch = self_.proposed_batch.write();
 
             let (result, new_state) =
                 self_.add_signature_to_batch(std::mem::take(&mut *proposed_batch), peer_ip, batch_id, signature);
+            let persist = matches!(&new_state, ProposedBatchState::Certifying(proposal) if proposal.needs_genesis());
             *proposed_batch = new_state;
             self_.proposal_cache_generation.fetch_add(1, Ordering::SeqCst);
-            result
-        })?
-        else {
+            result.map(|proposal| (proposal, persist))
+        })?;
+        let Some(proposal) = proposal else {
+            if persist {
+                let generation = self.proposal_cache_generation.load(Ordering::SeqCst);
+                self.store_proposal_cache(Some(generation)).await?;
+            }
             return Ok(());
         };
 
-        /* Proceeding to certify the batch. */
+        self.finish_certifying_batch(&proposal).await
+    }
 
+    /// Stores and broadcasts a proposal that reached quorum.
+    async fn finish_certifying_batch(&self, proposal: &Proposal<N>) -> Result<()> {
         info!("Quorum threshold reached - Preparing to certify our batch for round {}...", proposal.round());
 
         // Store the certified batch and broadcast it to all validators.
-        if let Err(e) = self.store_and_broadcast_certificate(&proposal).await {
+        if let Err(e) = self.store_and_broadcast_certificate(proposal).await {
             // Clear `Certified` if it still holds this batch, as `propose_batch` does not run while it is set.
             let batch_id = proposal.batch_id();
-            self.take_proposed_batch_if(|state| matches!(state, ProposedBatchState::Certified(id) if *id == batch_id));
+            self.take_proposed_batch_if(
+                |state| matches!(state, ProposedBatchState::Certified(proposal) if proposal.batch_id() == batch_id),
+            );
             // Reinsert the transmissions back into the ready queue for the next proposal.
-            self.reinsert_transmissions_into_workers(proposal.into_transmissions())?;
+            self.reinsert_transmissions_into_workers(proposal.transmissions().clone())?;
             return Err(e);
         }
 
@@ -1456,6 +1570,9 @@ impl<N: Network> Primary<N> {
             self.gateway.disconnect(peer_ip);
             bail!("Malicious peer - Received a batch certificate from an unauthorized validator IP ({peer_ip})");
         }
+        if certificate.genesis_hash().is_some() {
+            self.signing_genesis(true)?;
+        }
         // Ensure storage does not already contain the certificate.
         if self.storage.contains_certificate(certificate.id()) {
             return Ok(());
@@ -1472,7 +1589,7 @@ impl<N: Network> Primary<N> {
         let committee_id = certificate.committee_id();
 
         // Ensure the batch certificate is not from the current primary.
-        if self.gateway.account().address() == author {
+        if self.gateway.validator_address() == author {
             bail!("Received a batch certificate for myself ({author})");
         }
 
@@ -1572,7 +1689,7 @@ impl<N: Network> Primary<N> {
                 // Retrieve the latest certificate of the primary.
                 let primary_certificate = {
                     // Retrieve the primary address.
-                    let primary_address = self_.gateway.account().address();
+                    let primary_address = self_.gateway.validator_address();
 
                     // Iterate backwards from the latest round to find the primary certificate.
                     let mut certificate = None;
@@ -1929,7 +2046,7 @@ impl<N: Network> Primary<N> {
     /// Ensure the primary is not creating batch proposals too frequently.
     /// This checks that the certificate timestamp for the previous round is within the expected range.
     fn check_peer_proposal_timestamp(&self, previous_round: u64, author: Address<N>, timestamp: i64) -> Result<()> {
-        ensure!(author != self.gateway.account().address(), "Peer cannot propose a batch that is authored by myself");
+        ensure!(author != self.gateway.validator_address(), "Peer cannot propose a batch that is authored by myself");
 
         // Retrieve the timestamp of the previous timestamp to check against.
         let previous_timestamp = match self.storage.get_certificate_for_round_with_author(previous_round, author) {
@@ -1976,7 +2093,9 @@ impl<N: Network> Primary<N> {
         // Retrieve the committee lookback for the round.
         let committee_lookback = self.ledger.get_committee_lookback_for_round(proposal.round())?;
         // Create the batch certificate and transmissions.
-        let (certificate, transmissions) = crate::block_in_place(|| proposal.to_certificate(&committee_lookback))?;
+        let genesis = self.signing_genesis(proposal.needs_genesis())?;
+        let (certificate, transmissions) =
+            crate::block_in_place(|| proposal.to_certificate(&committee_lookback, genesis))?;
 
         // Convert the transmissions into a HashMap.
         // Note: Do not change the `Proposal` to use a HashMap. The ordering there is necessary for safety.
@@ -1997,7 +2116,9 @@ impl<N: Network> Primary<N> {
         // Transition from Certified back to None, unless the state already holds a newer proposal.
         let batch_id = proposal.batch_id();
         if self
-            .take_proposed_batch_if(|state| matches!(state, ProposedBatchState::Certified(id) if *id == batch_id))
+            .take_proposed_batch_if(
+                |state| matches!(state, ProposedBatchState::Certified(proposal) if proposal.batch_id() == batch_id),
+            )
             .is_some()
         {
             self.proposal_cache_generation.fetch_add(1, Ordering::SeqCst);
@@ -2079,6 +2200,11 @@ impl<N: Network> Primary<N> {
         // If the certificate already exists in storage, return early.
         if self.storage.contains_certificate(certificate.id()) {
             return Ok(());
+        }
+
+        if certificate.genesis_hash().is_some() {
+            self.signing_genesis(true)?;
+            self.storage.check_incoming_certificate(&certificate)?;
         }
 
         // If the peer is ahead, use the batch header to sync up to the peer.
@@ -2366,8 +2492,9 @@ impl<N: Network> Primary<N> {
         spawn_blocking!({
             let mut guard = guard;
             let proposal = match &*proposed_batch.read() {
-                ProposedBatchState::Certifying(p) => Some((**p).clone()),
-                _ => None,
+                ProposedBatchState::Certifying(proposal) => Some(proposal.as_ref().clone()),
+                ProposedBatchState::Certified(proposal) => Some(proposal.as_ref().clone()),
+                ProposedBatchState::None => None,
             };
             if let Some(proposal) = &proposal {
                 guard.0 = proposal.round();
@@ -2404,8 +2531,7 @@ impl<N: Network> Primary<N> {
         self.workers().iter().for_each(|worker| worker.shut_down());
         // Abort the tasks that the token has not ended yet, and drop their handles.
         self.handles.lock().drain(..).for_each(|handle| handle.abort());
-        // Save the current proposal cache to disk, taking the snapshot under the proposal cache lock.
-        // Only a Certifying batch is persisted; a Certified batch will appear in pending_certificates.
+        // The cache retains the signed proposal if certificate insertion is still in progress.
         if let Err(err) = self.store_proposal_cache(None).await {
             error!("{}", flatten_error(err));
         }
@@ -3240,7 +3366,9 @@ mod tests {
         let peer_address = accounts[1].1.address();
         let batch_id = Field::rand(&mut rng);
         let signature = primary.gateway.account().sign(&[batch_id], &mut rng).unwrap();
-        let signed_proposals = SignedProposals([(peer_address, (1, batch_id, signature))].into_iter().collect());
+        let signed_proposals = SignedProposals(
+            [(peer_address, (1, batch_id, CachedEndorsement::Legacy(signature)))].into_iter().collect(),
+        );
         ProposalCache::<CurrentNetwork>::new(1, None, signed_proposals, Default::default())
             .store(&primary.node_data_dir)
             .unwrap();
@@ -3310,7 +3438,7 @@ mod tests {
         let peer_address = accounts[1].1.address();
         let batch_id = Field::rand(&mut rng);
         let signature = primary.gateway.account().sign(&[batch_id], &mut rng).unwrap();
-        assert!(primary.cache_signed_proposal(peer_address, 1, batch_id, signature));
+        assert!(primary.cache_signed_proposal(peer_address, 1, batch_id, CachedEndorsement::Legacy(signature)));
         drop(cache_guard);
         shut_down.await.unwrap();
 
@@ -3354,7 +3482,12 @@ mod tests {
         // Cache a signature in memory only, as a concurrent handler does before it persists.
         let batch_id = proposal.batch_id();
         let signature = primary.gateway.account().sign(&[batch_id], &mut rng).unwrap();
-        assert!(primary.cache_signed_proposal(peer_account.1.address(), 1, batch_id, signature));
+        assert!(primary.cache_signed_proposal(
+            peer_account.1.address(),
+            1,
+            batch_id,
+            CachedEndorsement::Legacy(signature)
+        ));
         assert!(!primary.node_data_dir.current_proposal_cache_path().exists());
 
         // The duplicate proposal takes the resend path, which persists the signature before resending it.
@@ -3761,16 +3894,24 @@ mod tests {
         let (primary, accounts) = primary_without_handlers(&mut rng);
 
         let round = 3;
-        store_certificate_chain(&primary, &accounts, round, &mut rng);
-        let batch_id = Field::rand(&mut rng);
-        *primary.proposed_batch.write() = ProposedBatchState::Certified(batch_id);
+        let parents = store_certificate_chain(&primary, &accounts, round, &mut rng);
+        let proposal = Arc::new(create_test_proposal(
+            primary.gateway.account(),
+            primary.ledger.current_committee().unwrap(),
+            round,
+            parents,
+            now(),
+            0,
+            &mut rng,
+        ));
+        *primary.proposed_batch.write() = ProposedBatchState::Certified(proposal.clone());
 
         // Fast-forward several rounds.
         let next_round = round + 3;
         primary.try_increment_to_the_next_round(next_round).await.unwrap();
         assert_eq!(primary.current_round(), next_round);
 
-        assert_eq!(*primary.proposed_batch.read(), ProposedBatchState::Certified(batch_id));
+        assert_eq!(*primary.proposed_batch.read(), ProposedBatchState::Certified(proposal));
     }
 
     /// Each recheck of a pending proposal cancels the resends of the previous recheck, and the
@@ -3822,28 +3963,37 @@ mod tests {
         // The first proposal seen for a validator is cached.
         let id_2 = Field::rand(&mut rng);
         let sig_2 = account.sign(&[id_2], &mut rng).unwrap();
-        assert!(primary.cache_signed_proposal(author, 2, id_2, sig_2));
-        assert_eq!(primary.signed_proposals.read().get(&author).copied().unwrap(), (2, id_2, sig_2));
+        assert!(primary.cache_signed_proposal(author, 2, id_2, CachedEndorsement::Legacy(sig_2)));
+        assert_eq!(
+            primary.signed_proposals.read().get(&author).cloned().unwrap(),
+            (2, id_2, CachedEndorsement::Legacy(sig_2))
+        );
 
         // A newer round advances the cache.
         let id_3 = Field::rand(&mut rng);
         let sig_3 = account.sign(&[id_3], &mut rng).unwrap();
-        assert!(primary.cache_signed_proposal(author, 3, id_3, sig_3));
-        assert_eq!(primary.signed_proposals.read().get(&author).copied().unwrap(), (3, id_3, sig_3));
+        assert!(primary.cache_signed_proposal(author, 3, id_3, CachedEndorsement::Legacy(sig_3)));
+        assert_eq!(
+            primary.signed_proposals.read().get(&author).cloned().unwrap(),
+            (3, id_3, CachedEndorsement::Legacy(sig_3))
+        );
 
         // A conflicting batch for the cached round is refused, and leaves the cache intact.
         let conflicting_id = Field::rand(&mut rng);
         let conflicting_sig = account.sign(&[conflicting_id], &mut rng).unwrap();
-        assert!(!primary.cache_signed_proposal(author, 3, conflicting_id, conflicting_sig));
-        assert_eq!(primary.signed_proposals.read().get(&author).copied().unwrap(), (3, id_3, sig_3));
+        assert!(!primary.cache_signed_proposal(author, 3, conflicting_id, CachedEndorsement::Legacy(conflicting_sig)));
+        assert_eq!(
+            primary.signed_proposals.read().get(&author).cloned().unwrap(),
+            (3, id_3, CachedEndorsement::Legacy(sig_3))
+        );
 
         // The regression: a handler for an older round must not downgrade the cache.
         let stale_id = Field::rand(&mut rng);
         let stale_sig = account.sign(&[stale_id], &mut rng).unwrap();
-        assert!(!primary.cache_signed_proposal(author, 2, stale_id, stale_sig));
+        assert!(!primary.cache_signed_proposal(author, 2, stale_id, CachedEndorsement::Legacy(stale_sig)));
         assert_eq!(
-            primary.signed_proposals.read().get(&author).copied().unwrap(),
-            (3, id_3, sig_3),
+            primary.signed_proposals.read().get(&author).cloned().unwrap(),
+            (3, id_3, CachedEndorsement::Legacy(sig_3)),
             "a handler for an older round downgraded the signed-proposal cache"
         );
 
@@ -3851,8 +4001,8 @@ mod tests {
         let other_author = accounts[2].1.address();
         let other_id = Field::rand(&mut rng);
         let other_sig = account.sign(&[other_id], &mut rng).unwrap();
-        assert!(primary.cache_signed_proposal(other_author, 1, other_id, other_sig));
-        assert_eq!(primary.signed_proposals.read().get(&author).copied().unwrap().0, 3);
+        assert!(primary.cache_signed_proposal(other_author, 1, other_id, CachedEndorsement::Legacy(other_sig)));
+        assert_eq!(primary.signed_proposals.read().get(&author).cloned().unwrap().0, 3);
     }
 
     #[test_log::test(tokio::test)]
@@ -4196,7 +4346,7 @@ mod tests {
 
         // Have the primary process only one signature, mimicking a lack of quorum.
         let (socket_addr, signature) = signatures.first().unwrap();
-        primary.process_batch_signature_from_peer(*socket_addr, *signature).await.unwrap();
+        primary.process_batch_signature_from_peer(*socket_addr, signature.clone()).await.unwrap();
 
         // Check the certificate was not created and stored by the primary.
         assert!(!primary.storage.contains_certificate_in_round_from(round, primary.gateway.account().address()));
@@ -4234,7 +4384,7 @@ mod tests {
 
         // Have the primary process only one signature, mimicking a lack of quorum.
         let (socket_addr, signature) = signatures.first().unwrap();
-        primary.process_batch_signature_from_peer(*socket_addr, *signature).await.unwrap();
+        primary.process_batch_signature_from_peer(*socket_addr, signature.clone()).await.unwrap();
 
         // Check the certificate was not created and stored by the primary.
         assert!(!primary.storage.contains_certificate_in_round_from(round, primary.gateway.account().address()));
@@ -4267,7 +4417,7 @@ mod tests {
         let batch_id = proposal.batch_id();
 
         // Simulate the race: the batch has been taken for certification but not yet stored.
-        *primary.proposed_batch.write() = ProposedBatchState::Certified(batch_id);
+        *primary.proposed_batch.write() = ProposedBatchState::Certified(Arc::new(proposal));
 
         // Send a late signature for the batch being certified.
         let (socket_addr, account) =
@@ -4278,7 +4428,9 @@ mod tests {
         // The signature should be accepted without error (silently dropped).
         assert!(primary.process_batch_signature_from_peer(*socket_addr, batch_signature).await.is_ok());
         // The batch state is unchanged (still BeingCertified — no new proposal was set).
-        assert!(matches!(&*primary.proposed_batch.read(), ProposedBatchState::Certified(id) if *id == batch_id));
+        assert!(
+            matches!(&*primary.proposed_batch.read(), ProposedBatchState::Certified(proposal) if proposal.batch_id() == batch_id)
+        );
     }
 
     // Tests that a signature for a completely unknown batch ID is rejected even when another
@@ -4315,7 +4467,7 @@ mod tests {
         assert_ne!(batch_id_a, batch_id_b);
 
         // Simulate certifying batch A.
-        *primary.proposed_batch.write() = ProposedBatchState::Certified(batch_id_a);
+        *primary.proposed_batch.write() = ProposedBatchState::Certified(Arc::new(proposal_a));
 
         // Send a signature for batch B (a genuinely unknown ID).
         let (socket_addr, account) =
@@ -4406,7 +4558,8 @@ mod tests {
             accounts.iter().filter(|(_, account)| account.address() != primary.gateway.account().address())
         {
             let signature = peer_account.sign(&[batch_id], &mut rng).unwrap();
-            let (result, new_state) = primary.add_signature_to_batch(state, *peer_ip, batch_id, signature);
+            let (result, new_state) =
+                primary.add_signature_to_batch(state, *peer_ip, batch_id, ValidatorSignature::Legacy(signature));
             state = new_state;
             if let Some(proposal) = result.unwrap() {
                 certified = Some(proposal);
@@ -4414,7 +4567,7 @@ mod tests {
             }
         }
         let certified = certified.expect("quorum should be reached");
-        assert_eq!(state, ProposedBatchState::Certified(batch_id));
+        assert_eq!(state, ProposedBatchState::Certified(certified.clone()));
 
         // A newer proposal replaces the state before the certificate is stored.
         let newer_proposal = create_test_proposal(
@@ -4620,8 +4773,12 @@ mod tests {
         let batch_id = Field::rand(&mut rng);
         let signature = accounts[1].1.sign(&[batch_id], &mut rng).unwrap();
 
-        let (result, new_state) =
-            primary.add_signature_to_batch(ProposedBatchState::None, peer_ip, batch_id, signature);
+        let (result, new_state) = primary.add_signature_to_batch(
+            ProposedBatchState::None,
+            peer_ip,
+            batch_id,
+            ValidatorSignature::Legacy(signature),
+        );
 
         assert!(result.is_err());
         assert_eq!(new_state, ProposedBatchState::None);
@@ -4634,32 +4791,57 @@ mod tests {
         let (primary, accounts) = primary_without_handlers(&mut rng);
 
         let peer_ip = accounts[1].0;
-        let batch_id = Field::rand(&mut rng);
+        let proposal = Arc::new(create_test_proposal(
+            primary.gateway.account(),
+            primary.ledger.current_committee().unwrap(),
+            1,
+            Default::default(),
+            now(),
+            0,
+            &mut rng,
+        ));
+        let batch_id = proposal.batch_id();
         let signature = accounts[1].1.sign(&[batch_id], &mut rng).unwrap();
 
-        let (result, new_state) =
-            primary.add_signature_to_batch(ProposedBatchState::Certified(batch_id), peer_ip, batch_id, signature);
+        let (result, new_state) = primary.add_signature_to_batch(
+            ProposedBatchState::Certified(proposal.clone()),
+            peer_ip,
+            batch_id,
+            ValidatorSignature::Legacy(signature),
+        );
 
         assert!(result.unwrap().is_none());
-        assert_eq!(new_state, ProposedBatchState::Certified(batch_id));
+        assert_eq!(new_state, ProposedBatchState::Certified(proposal));
     }
 
-    /// State is `Certified` with a *different* batch ID — error returned, state becomes `None`.
+    /// State is `Certified` with a different batch ID — returns an error and keeps the proposal.
     #[test]
     fn test_add_signature_to_batch_certified_different_id() {
         let mut rng = TestRng::default();
         let (primary, accounts) = primary_without_handlers(&mut rng);
 
         let peer_ip = accounts[1].0;
-        let certified_id = Field::rand(&mut rng);
+        let proposal = Arc::new(create_test_proposal(
+            primary.gateway.account(),
+            primary.ledger.current_committee().unwrap(),
+            1,
+            Default::default(),
+            now(),
+            0,
+            &mut rng,
+        ));
         let other_id = Field::rand(&mut rng);
         let signature = accounts[1].1.sign(&[other_id], &mut rng).unwrap();
 
-        let (result, new_state) =
-            primary.add_signature_to_batch(ProposedBatchState::Certified(certified_id), peer_ip, other_id, signature);
+        let (result, new_state) = primary.add_signature_to_batch(
+            ProposedBatchState::Certified(proposal.clone()),
+            peer_ip,
+            other_id,
+            ValidatorSignature::Legacy(signature),
+        );
 
         assert!(result.is_err());
-        assert_eq!(new_state, ProposedBatchState::Certified(certified_id));
+        assert_eq!(new_state, ProposedBatchState::Certified(proposal));
     }
 
     /// State is `Certifying` for a *different* batch ID that **is already in storage** — silently
@@ -4696,7 +4878,7 @@ mod tests {
             ProposedBatchState::Certifying(Box::new(proposal)),
             peer_ip,
             stored_batch_id,
-            signature,
+            ValidatorSignature::Legacy(signature),
         );
 
         assert!(result.unwrap().is_none());
@@ -4730,7 +4912,7 @@ mod tests {
             ProposedBatchState::Certifying(Box::new(proposal)),
             peer_ip,
             unknown_id,
-            signature,
+            ValidatorSignature::Legacy(signature),
         );
 
         assert!(result.is_err());
@@ -4763,28 +4945,29 @@ mod tests {
             ProposedBatchState::Certifying(Box::new(proposal)),
             peer_ip,
             batch_id,
-            signature,
+            ValidatorSignature::Legacy(signature),
         );
 
         assert!(result.unwrap().is_none());
         assert_eq!(new_state.as_proposal().unwrap().batch_id(), batch_id);
     }
 
-    /// Matching batch ID, all peers sign — quorum reached, proposal extracted and state becomes
-    /// `Certified`.
-    #[test]
-    fn test_add_signature_to_batch_certifying_matching_quorum_reached() {
+    /// A shutdown between reaching quorum and storing the certificate preserves the original batch.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_restart_resumes_proposal_with_quorum() {
         let mut rng = TestRng::default();
         let (primary, accounts) = primary_without_handlers(&mut rng);
         map_account_addresses(&primary, &accounts);
 
+        let committee = primary.ledger.current_committee().unwrap();
+        let round = primary.current_round();
         let proposal = create_test_proposal(
             primary.gateway.account(),
-            primary.ledger.current_committee().unwrap(),
-            1,
+            committee.clone(),
+            round,
             Default::default(),
             now(),
-            0,
+            1,
             &mut rng,
         );
         let batch_id = proposal.batch_id();
@@ -4797,7 +4980,8 @@ mod tests {
 
         for (peer_ip, peer_account) in &peers {
             let signature = peer_account.sign(&[batch_id], &mut rng).unwrap();
-            let (result, new_state) = primary.add_signature_to_batch(state, *peer_ip, batch_id, signature);
+            let (result, new_state) =
+                primary.add_signature_to_batch(state, *peer_ip, batch_id, ValidatorSignature::Legacy(signature));
             state = new_state;
             if result.as_ref().unwrap().is_some() {
                 final_result = Some(result);
@@ -4808,7 +4992,27 @@ mod tests {
         // Quorum must have been reached with the committee's peers.
         let proposal = final_result.expect("quorum should be reached").unwrap().unwrap();
         assert_eq!(proposal.batch_id(), batch_id);
-        assert_eq!(state, ProposedBatchState::Certified(batch_id));
+        assert_eq!(state, ProposedBatchState::Certified(proposal.clone()));
+        *primary.proposed_batch.write() = state;
+        primary.shut_down().await;
+        assert!(!primary.storage.contains_batch(batch_id));
+
+        let height = CurrentNetwork::CONSENSUS_HEIGHT(ConsensusVersion::V1).unwrap();
+        let mut restarted = primary_with_committee(0, &accounts, committee, height);
+        restarted.node_data_dir = primary.node_data_dir.clone();
+        restarted.load_proposal_cache().await.unwrap();
+        let restored_bytes = restarted.proposed_batch.read().as_proposal().unwrap().to_bytes_le().unwrap();
+        assert_eq!(restored_bytes, proposal.to_bytes_le().unwrap());
+
+        // The proposal task can finish the exact batch without receiving another peer vote.
+        assert!(!restarted.propose_batch().await.unwrap());
+        let author = restarted.gateway.validator_address();
+        let certificate = restarted.storage.get_certificate_for_round_with_author(round, author).unwrap();
+        assert_eq!(certificate.batch_header(), proposal.batch_header());
+        assert!(proposal.transmissions().keys().all(|id| restarted.storage.contains_retrievable_transmission(*id)));
+        assert!(restarted.proposed_batch.read().is_none());
+        assert!(!restarted.propose_batch().await.unwrap());
+        assert_eq!(restarted.storage.get_certificates_for_round(round).len(), 1);
     }
 
     /// Without a BFT callback the primary advances the round by itself. With a callback whose

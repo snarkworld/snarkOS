@@ -614,6 +614,7 @@ impl<N: Network, C: ConsensusStorage<N>> Client<N, C> {
                         let state_roots = [
                             transaction.execution().map(|t| t.global_state_root()),
                             transaction.fee_transition().map(|t| t.global_state_root()),
+                            transaction.builtin().map(|signed| signed.body.state_root),
                         ]
                         .into_iter()
                         .flatten();

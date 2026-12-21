@@ -9,6 +9,29 @@
     <a href="https://github.com/aleo-labs-protocol/snarkOS"><img src="https://img.shields.io/badge/contributors-59-ee8449"/></a>
 </p>
 
+## Development account directory
+
+This branch pins the [PQ account VM](https://github.com/snarkworld/snarkVM/tree/snarkvm-pq-address) by commit in Cargo.toml. Build with `cargo build --locked --features dev-network` and start a fresh development network. The following read-only paths use a standard 63-character owner address. They are available after the registry freezes at height 160.
+
+| GET endpoint | Response |
+| --- | --- |
+| `/v2/testnet/account/{owner}/sharing-key` | The owner, genesis and ML-KEM destination for a registered or published account |
+| `/v2/testnet/account/{owner}/migration-proof` | The migrated destination, Poseidon root, leaf index, 32 siblings, three BLAKE2b-512 root fields and 32 full-width siblings |
+
+Both endpoints return JSON `null` for missing entries. A newly derived account has no migration proof. An unsynced node, an unsealed registry or saturated proof workers return HTTP 503. The routes are absent on networks without the development schedule.
+
+A wallet must check the genesis, owner and both migration paths against trusted values from `credits_t.aleo/alias_root` (keys `0u8` through `3u8`). For a derived account, recompute its address from the supplied destination. Cache verified keys and paths locally. The node sees which address a client queries.
+
+The four-validator rehearsal on 21 December 2026 used a development build with these endpoints. The wallet checked the migrated issuer’s proofs, fetched the new customer’s published key and reopened the encrypted receipt after a restart. For an ordinary execution with a public fee, a successful broadcast means the node took custody. Wait for the confirmed transaction and check its status. All four nodes accepted a conflicting redemption for processing and then rejected it because the input was already spent.
+
+Run the route test with `cargo test --locked -p snarkos-node-rest --lib --features dev-network account_directory_routes_observe_freeze`.
+
+## Transparent public transfers on a local devnet
+
+Build with `cargo build --locked --features dev-network` and start a disposable network-1 ledger from genesis. The VM activates public transfers at height 120. Use `snarkos developer derive-public-address` to derive a legacy, P-521 or ML-DSA-65 address from a key file. Use `snarkos developer transfer-public` to sign and submit a payment.
+
+After height 121, run `.ci/test_t_transfers.py` with the funded legacy key and both transparent key files. Pass one `--observer` per additional node to compare their receipts and block commitments. Add `--check-rejection` to verify that a signed overspend debits only the fee and preserves its original intent ID. [Setup and test commands](https://github.com/aleo-labs-protocol/aleo-t-address/tree/m1-public-transfers#public-transfers-on-a-development-ledger)
+
 ## <a name='TableofContents'></a>Table of Contents 
 
 * [1. Overview](#1-overview)
