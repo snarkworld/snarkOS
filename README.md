@@ -22,7 +22,11 @@ Both endpoints return JSON `null` for missing entries. A newly derived account h
 
 A wallet must check the genesis, owner and both migration paths against trusted values from `credits_t.aleo/alias_root` (keys `0u8` through `3u8`). For a derived account, recompute its address from the supplied destination. Cache verified keys and paths locally. The node sees which address a client queries.
 
-The four-validator rehearsal on 21 December 2026 used a development build with these endpoints. The wallet checked the migrated issuer’s proofs, fetched the new customer’s published key and reopened the encrypted receipt after a restart. For an ordinary execution with a public fee, a successful broadcast means the node took custody. Wait for the confirmed transaction and check its status. All four nodes accepted a conflicting redemption for processing and then rejected it because the input was already spent.
+This development chain uses v0.2 address derivation. From block 161 a legacy execution and each private legacy fee need a signer proof. A retired key cannot authorize a transaction through a separate sponsor. Legacy proofs expose a stable address hash, so observers can link transactions by the same legacy signer. A migrated wallet must keep private backups for historical records. See the [VM migration guide](https://github.com/snarkworld/snarkVM/tree/snarkvm-pq-address#spending-a-record-created-before-migration).
+
+The 21 December 2026 rehearsal used five loopback validators with their original consensus keys. They agreed on the migration, public transfers, key publication, account-funded deployment, private mint and redemption. One validator stopped during the mint. All five recovered the original receipt at height 371 and confirmed redemption at 490. A second restart preserved balances and the spent input through height 565.
+
+For an execution with a public fee, a successful broadcast means the node took custody. Wait for the confirmed transaction and check its status. All five nodes refused a sponsored legacy execution, a missing signer proof and a conflicting redemption during consensus processing.
 
 Run the route test with `cargo test --locked -p snarkos-node-rest --lib --features dev-network account_directory_routes_observe_freeze`.
 

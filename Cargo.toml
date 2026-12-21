@@ -49,7 +49,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [ 'cfg(locktick)', 'cfg(shuttle)
 [workspace.dependencies.snarkvm]
 #path = "../snarkVM"
 git = "https://github.com/snarkworld/snarkVM.git"
-rev = "78127c291ff3f428c4ac6cd61c90c964039f7201"
+rev = "82f26e4c0b44c488ae28dd231837a4ab98c5832b"
 #version = "=4.12.0"
 default-features = false
 
