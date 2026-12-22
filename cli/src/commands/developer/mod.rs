@@ -25,11 +25,17 @@ pub use deployment_freeze::*;
 mod execute;
 pub use execute::*;
 
+mod proof_switch;
+pub use proof_switch::ProofSwitch;
+
 mod scan;
 pub use scan::*;
 
 mod transfer_private;
 pub use transfer_private::*;
+
+mod transfer_public;
+pub use transfer_public::*;
 
 use crate::helpers::{
     args::{api_version_of, network_id_parser, prepare_endpoint},
@@ -87,14 +93,22 @@ pub enum DeveloperCommand {
     Decrypt(Decrypt),
     /// Deploy a program.
     Deploy(Deploy),
+    /// Derive the public address for an account key file.
+    DerivePublicAddress(DerivePublicAddress),
     /// Vote on, or show, the deployment freeze (`aleo_protocol_controls.aleo`).
     DeploymentFreeze(DeploymentFreeze),
+    /// Sign, tally or submit votes to disable or enable a proof system.
+    ProofSwitch(ProofSwitch),
     /// Execute a program function.
     Execute(Execute),
     /// Scan the node for records.
     Scan(Scan),
+    /// Manage public stake for t-addresses on a development network.
+    StakePublic(StakePublic),
     /// Execute the `credits.aleo/transfer_private` function.
     TransferPrivate(TransferPrivate),
+    /// Transfer public credits to or from a t-address on a development network.
+    TransferPublic(TransferPublic),
 }
 
 /// Use the Provable explorer's API by default.
@@ -231,10 +245,14 @@ impl Developer {
         match self.command {
             Decrypt(decrypt) => decrypt.parse::<N>(),
             Deploy(deploy) => deploy.parse::<N>(),
+            DerivePublicAddress(derive_address) => derive_address.parse::<N>(),
             DeploymentFreeze(deployment_freeze) => deployment_freeze.parse::<N>(),
+            ProofSwitch(command) => command.parse::<N>(),
             Execute(execute) => execute.parse::<N>(),
             Scan(scan) => scan.parse::<N>(),
+            StakePublic(stake_public) => stake_public.parse::<N>(),
             TransferPrivate(transfer_private) => transfer_private.parse::<N>(),
+            TransferPublic(transfer_public) => transfer_public.parse::<N>(),
         }
     }
 
@@ -475,18 +493,23 @@ impl Developer {
 
     /// Fails if the confirmed transaction was rejected.
     ///
-    /// A rejected deployment or execution is still included in a block, but only its fee is applied.
+    /// A rejected transaction is still included in a block, and only its fee is applied.
     fn ensure_accepted<N: Network>(
         confirmed: &ConfirmedTransaction<N>,
         transaction_id: &N::TransactionID,
     ) -> Result<()> {
         match confirmed {
-            ConfirmedTransaction::AcceptedDeploy(..) | ConfirmedTransaction::AcceptedExecute(..) => Ok(()),
+            ConfirmedTransaction::AcceptedDeploy(..)
+            | ConfirmedTransaction::AcceptedExecute(..)
+            | ConfirmedTransaction::AcceptedBuiltin(..) => Ok(()),
             ConfirmedTransaction::RejectedDeploy(..) => {
                 bail!("❌ Deployment {transaction_id} was rejected, and only its fee was paid")
             }
             ConfirmedTransaction::RejectedExecute(..) => {
                 bail!("❌ Execution {transaction_id} was rejected, and only its fee was paid")
+            }
+            ConfirmedTransaction::RejectedBuiltin(..) => {
+                bail!("❌ Built-in transaction {transaction_id} was rejected, and only its fee was paid")
             }
         }
     }
@@ -616,7 +639,13 @@ impl Developer {
                                 broadcast_endpoint
                             )
                         }
-                        _ => unreachable!(),
+                        Transaction::Builtin(..) => {
+                            println!(
+                                "⌛ Built-in transaction {transaction_id} ('{}') has been broadcast to {broadcast_endpoint}.",
+                                operation.bold()
+                            )
+                        }
+                        Transaction::Fee(..) => unreachable!(),
                     }
 
                     // If wait is enabled, wait for transaction confirmation
@@ -635,6 +664,9 @@ impl Developer {
                             Transaction::Execute(..) => {
                                 println!("✅ Execution {transaction_id} ('{}') confirmed!", operation.bold())
                             }
+                            Transaction::Builtin(..) => {
+                                println!("✅ Built-in transaction {transaction_id} ('{}') confirmed!", operation.bold())
+                            }
                             Transaction::Fee(..) => unreachable!(),
                         }
                     }
@@ -650,6 +682,11 @@ impl Developer {
                         return Err(error.context(anyhow!(
                             "Failed to broadcast execution '{op}' to {broadcast_endpoint}",
                             op = operation.bold()
+                        )));
+                    }
+                    Transaction::Builtin(..) => {
+                        return Err(error.context(format!(
+                            "Failed to broadcast built-in transaction {transaction_id} to {broadcast_endpoint}"
                         )));
                     }
                     Transaction::Fee(..) => unreachable!(),

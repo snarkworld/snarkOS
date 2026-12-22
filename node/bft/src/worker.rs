@@ -35,6 +35,8 @@ use snarkos_utilities::{
     locks::parking_lot::{Mutex, RwLock},
     time::timeout,
 };
+#[cfg(test)]
+use snarkvm::console::account::ValidatorIdentity;
 use snarkvm::{
     console::prelude::*,
     ledger::{
@@ -752,7 +754,7 @@ mod tests {
             narwhal::{BatchCertificate, Transmission, TransmissionID},
             test_helpers::sample_deployment_transaction,
         },
-        prelude::{Address, ToBytes},
+        prelude::ToBytes,
         synthesizer::process::aleo_protocol_controls::FreezeWindow,
     };
 
@@ -784,8 +786,8 @@ mod tests {
             fn latest_block_height(&self) -> u32;
             fn latest_block(&self) -> Block<N>;
             fn latest_restrictions_id(&self) -> Field<N>;
-            fn latest_leader(&self) -> Option<(u64, Address<N>)>;
-            fn update_latest_leader(&self, round: u64, leader: Address<N>);
+            fn latest_leader(&self) -> Option<(u64, ValidatorIdentity<N>)>;
+            fn update_latest_leader(&self, round: u64, leader: ValidatorIdentity<N>);
             fn contains_block_height(&self, height: u32) -> bool;
             fn get_block_height(&self, hash: &N::BlockHash) -> Result<u32>;
             fn get_block_hash(&self, height: u32) -> Result<N::BlockHash>;

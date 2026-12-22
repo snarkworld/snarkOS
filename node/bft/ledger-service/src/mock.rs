@@ -15,6 +15,7 @@
 
 use crate::{BeginLedgerUpdateError, LedgerService, LedgerUpdateService, fmt_id};
 use snarkvm::{
+    console::account::ValidatorIdentity,
     ledger::{
         Block,
         CheckBlockError,
@@ -24,7 +25,7 @@ use snarkvm::{
         narwhal::{BatchCertificate, Data, Subdag, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
     },
-    prelude::{Address, ConsensusVersion, Field, Network, Result, Zero, bail, consensus_config_value},
+    prelude::{ConsensusVersion, Field, Network, Result, Zero, bail, consensus_config_value},
     synthesizer::process::aleo_protocol_controls::FreezeWindow,
 };
 
@@ -204,12 +205,12 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
     }
 
     /// Returns the latest cached leader and its associated round.
-    fn latest_leader(&self) -> Option<(u64, Address<N>)> {
+    fn latest_leader(&self) -> Option<(u64, ValidatorIdentity<N>)> {
         None
     }
 
     /// Updates the latest cached leader and its associated round.
-    fn update_latest_leader(&self, _round: u64, _leader: Address<N>) {}
+    fn update_latest_leader(&self, _round: u64, _leader: ValidatorIdentity<N>) {}
 
     /// Returns `true` if the given block height exists in the canonical ledger.
     fn contains_block_height(&self, height: u32) -> bool {

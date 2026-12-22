@@ -15,6 +15,7 @@
 
 use crate::{BeginLedgerUpdateError, LedgerService, LedgerUpdateService};
 use snarkvm::{
+    console::account::ValidatorIdentity,
     ledger::{
         Block,
         CheckBlockError,
@@ -24,7 +25,7 @@ use snarkvm::{
         narwhal::{BatchCertificate, Data, Transmission, TransmissionID},
         puzzle::{Solution, SolutionID},
     },
-    prelude::{Address, ConsensusVersion, Field, Network, Result, Zero, bail},
+    prelude::{ConsensusVersion, Field, Network, Result, Zero, bail},
 };
 
 use std::ops::Range;
@@ -65,12 +66,12 @@ impl<N: Network> LedgerService<N> for ProverLedgerService<N> {
     }
 
     /// Returns the latest cached leader and its associated round.
-    fn latest_leader(&self) -> Option<(u64, Address<N>)> {
+    fn latest_leader(&self) -> Option<(u64, ValidatorIdentity<N>)> {
         unreachable!("Latest leader does not exist in prover");
     }
 
     /// Updates the latest cached leader and its associated round.
-    fn update_latest_leader(&self, _round: u64, _leader: Address<N>) {
+    fn update_latest_leader(&self, _round: u64, _leader: ValidatorIdentity<N>) {
         unreachable!("Latest leader does not exist in prover");
     }
 

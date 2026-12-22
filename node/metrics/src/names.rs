@@ -23,7 +23,7 @@ pub(super) const COUNTER_NAMES: [&str; 7] = [
     consensus::UNCONFIRMED_TRANSACTIONS,
 ];
 
-pub(super) const GAUGE_NAMES: [&str; 34] = [
+pub(super) const GAUGE_NAMES: [&str; 36] = [
     bft::CONNECTED,
     bft::CONNECTED_STAKE,
     bft::CONNECTED_STAKE_WITH_MATCHING_SHA,
@@ -38,8 +38,10 @@ pub(super) const GAUGE_NAMES: [&str; 34] = [
     blocks::TRANSACTIONS,
     blocks::ACCEPTED_DEPLOY,
     blocks::ACCEPTED_EXECUTE,
+    blocks::ACCEPTED_BUILTIN,
     blocks::REJECTED_DEPLOY,
     blocks::REJECTED_EXECUTE,
+    blocks::REJECTED_BUILTIN,
     blocks::ABORTED_TRANSACTIONS,
     blocks::ABORTED_SOLUTIONS,
     blocks::PROOF_TARGET,
@@ -116,8 +118,10 @@ pub mod blocks {
     pub const SOLUTIONS: &str = "snarkos_blocks_solutions_total";
     pub const ACCEPTED_DEPLOY: &str = "snarkos_blocks_accepted_deploy";
     pub const ACCEPTED_EXECUTE: &str = "snarkos_blocks_accepted_execute";
+    pub const ACCEPTED_BUILTIN: &str = "snarkos_blocks_accepted_builtin";
     pub const REJECTED_DEPLOY: &str = "snarkos_blocks_rejected_deploy";
     pub const REJECTED_EXECUTE: &str = "snarkos_blocks_rejected_execute";
+    pub const REJECTED_BUILTIN: &str = "snarkos_blocks_rejected_builtin";
     pub const ABORTED_TRANSACTIONS: &str = "snarkos_blocks_aborted_transactions";
     pub const ABORTED_SOLUTIONS: &str = "snarkos_blocks_aborted_solutions";
     pub const PROOF_TARGET: &str = "snarkos_blocks_proof_target";

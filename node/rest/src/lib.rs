@@ -1972,10 +1972,10 @@ mod route_tests {
         let rest = sample_rest().await;
         let genesis = sample_genesis_block::<CurrentNetwork>();
         let transaction = genesis.transactions().iter().next().unwrap().transaction().clone();
-        let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
+        let message = Message::UnconfirmedTransaction(Box::new(UnconfirmedTransaction {
             transaction_id: transaction.id(),
             transaction: Data::Object(transaction),
-        });
+        }));
         assert!(rest.routing.propagate_submission(message).is_empty());
     }
 

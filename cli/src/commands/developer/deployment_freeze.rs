@@ -265,7 +265,9 @@ fn tally<N: Network>(
             problems.push(format!("{address}: duplicate"));
             continue;
         }
-        let Some((stake, _, _)) = committee.members().get(&address) else {
+        let Some((stake, _, _)) =
+            committee.members().get(&snarkvm::console::account::ValidatorIdentity::Legacy(address))
+        else {
             problems.push(format!("{address}: not in the committee"));
             continue;
         };
@@ -300,7 +302,8 @@ fn tally_from_node<N: Network>(endpoint: &str, votes: &VoteArgs) -> Result<Tally
 
 /// Returns the inputs of `submit_votes` for the tallied signatures.
 fn submission_inputs<N: Network>(tally: &Tally<N>) -> Result<Vec<String>> {
-    let (list, count) = committee_list(tally.committee.members().keys().copied())?;
+    let (list, count) =
+        committee_list(tally.committee.members().keys().map(|member| member.legacy()).collect::<Result<Vec<_>>>()?)?;
     let (mask, signatures) = signed_slots(&list, |member| tally.signed.get(member).map(|(signature, _)| *signature))?;
     let inputs = submit_votes_inputs(&list, count, mask, &signatures, &tally.vote.literal())?;
     Ok(inputs.iter().map(ToString::to_string).collect())

@@ -67,8 +67,8 @@ impl<N: Network> TransactionsQueue<N> {
 
     /// Returns `true` if [`Self::insert`] would now admit a new transaction of the given kind and priority
     /// fee: the queue has room, or the priority fee is at least the lowest queued one, which it evicts.
-    pub fn would_admit(&self, is_execute: bool, priority_fee: U64<N>) -> bool {
-        match is_execute {
+    pub fn would_admit(&self, uses_execution_queue: bool, priority_fee: U64<N>) -> bool {
+        match uses_execution_queue {
             true => self.executions.would_admit(priority_fee),
             false => self.deployments.would_admit(priority_fee),
         }
@@ -81,8 +81,8 @@ impl<N: Network> TransactionsQueue<N> {
         priority_fee: U64<N>,
         on_verified: OnVerified,
     ) -> Result<QueueInsertion<N::TransactionID>> {
-        let is_execute = transaction.is_execute();
-        let result = if is_execute {
+        let uses_execution_queue = transaction.is_execute() || transaction.is_builtin();
+        let result = if uses_execution_queue {
             self.executions.insert(transaction_id, transaction, priority_fee, on_verified)
         } else {
             self.deployments.insert(transaction_id, transaction, priority_fee, on_verified)
@@ -91,7 +91,7 @@ impl<N: Network> TransactionsQueue<N> {
         #[cfg(feature = "metrics")]
         {
             if let Ok(QueueInsertion::InsertedWithEviction(_)) = result {
-                let kind = if is_execute { "execute" } else { "deploy" };
+                let kind = if uses_execution_queue { "execute" } else { "deploy" };
                 metrics::increment_counter_1(metrics::consensus::MEMPOOL_EVICTED, "kind", kind);
             }
             metrics::gauge(metrics::consensus::DEPLOYMENTS_PRIORITY_QUEUE_SIZE, self.deployments.priority_len() as f64);
@@ -410,7 +410,7 @@ pub(crate) mod tests {
             *transition.scm(),
         )
         .unwrap();
-        let fee = Fee::from_unchecked(transition, fee.global_state_root(), fee.proof().cloned());
+        let fee = Fee::from_unchecked(transition, fee.global_state_root(), fee.authorization().clone());
 
         Transaction::from_execution(execution.as_ref().clone(), Some(fee)).unwrap()
     }

@@ -1635,7 +1635,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// POST /<network>/transaction/broadcast
     ///
     /// The route checks each transaction's fee, as gossip does; a validator's BFT worker checks the transaction
-    /// in full before it enters a batch. A transaction without a fee is checked in full. A transaction whose global
+    /// in full before it enters a batch. A transaction without a fee transition is checked in full. A transaction whose global
     /// state root this node still does not know after the wait below is rejected. The `check_transaction` query
     /// parameter only selects the 203 below.
     ///
@@ -1705,7 +1705,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
 
         // Take a place in the verification queue before anything waits, so the broadcasts waiting for a global
         // state root or a verifier are bounded.
-        let queued = match tx.is_execute() {
+        let queued = match tx.is_execute() || tx.is_builtin() {
             true => rest.verification_slots.executions.reserve()?,
             false => rest.verification_slots.deploys.reserve()?,
         };
@@ -1732,6 +1732,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         let state_roots = [
             tx.execution().map(|execution| execution.global_state_root()),
             tx.fee_transition().map(|fee| fee.global_state_root()),
+            tx.builtin().map(|signed| signed.body.state_root),
         ];
         let knows_state_roots = || -> anyhow::Result<bool> {
             for root in state_roots.iter().flatten() {
@@ -1780,7 +1781,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                                         }
                                     })
                                     .and_then(|()| ledger.vm().check_fee(&tx, None, false)),
-                                // The full check applies the VM's fee exemption.
+                                // The VM handles fee exemptions and native built-in fees in its full check.
                                 None => ledger.check_transaction_basic(&tx, None, &mut rand::rng()),
                             };
                             #[cfg(feature = "metrics")]
@@ -1823,10 +1824,10 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         }
 
         // Prepare the unconfirmed transaction message, reusing the serialized bytes.
-        let message = Message::UnconfirmedTransaction(UnconfirmedTransaction {
+        let message = Message::UnconfirmedTransaction(Box::new(UnconfirmedTransaction {
             transaction_id: tx_id,
             transaction: Data::Buffer(bytes.into()),
-        });
+        }));
 
         let admission = match &self.consensus {
             // A validator admits the transaction to its memory pool, and relays it once its BFT worker has checked it
