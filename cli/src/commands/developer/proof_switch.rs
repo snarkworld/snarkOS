@@ -48,6 +48,10 @@ pub struct ProofSwitch {
 enum Change {
     Disable,
     Enable,
+    /// Freeze deployments after 60 blocks until 201,600 blocks from approval.
+    Freeze,
+    /// End a pending or active deployment freeze.
+    Thaw,
 }
 
 #[derive(Debug, Args)]
@@ -117,7 +121,8 @@ fn check_state<N: Network>(vote: &ProofSwitchVote, candidate: u32, nonce: u64, w
     ensure!(vote.network_id == N::ID, "Vote belongs to another network");
     ensure!(vote.nonce == nonce, "Stale vote nonce, expected {nonce}");
     ensure!(candidate < vote.expires, "Vote expires before it can be included");
-    ensure!(vote.disables() != window.is_policy_active_at(candidate), "Vote would not change the proof switch");
+    nonce.checked_add(1).context("Control nonce overflow")?;
+    window.apply_vote(vote, candidate)?;
     Ok(())
 }
 
@@ -129,11 +134,11 @@ struct Snapshot<N: Network> {
 }
 
 impl<N: Network> Snapshot<N> {
-    fn read(endpoint: Uri, system: ProofSystem) -> Result<Self> {
+    fn read(endpoint: Uri, control_key: u8) -> Result<Self> {
         let endpoint = prepare_endpoint(endpoint)?;
         let tip =
             || Developer::http_get_json::<N, u32>(&endpoint, "block/height/latest")?.context("Missing chain height");
-        let key = format!("{}u8", system.control_key());
+        let key = format!("{control_key}u8");
         let read = |mapping| Developer::get_mapping_value::<N>(&endpoint, PROTOCOL_CONTROLS_PROGRAM_ID, mapping, &key);
         // Bracket current-state reads so a block cannot change the nonce or membership mid-tally.
         for _ in 0..5 {
@@ -187,7 +192,7 @@ fn tally<N: Network>(committee: &Committee<N>, vote: ProofSwitchVote, lines: &st
     let mut valid = IndexMap::new();
     let mut problems = Vec::new();
     let fields = vote.to_fields::<N>()?;
-    let bytes = vote.signing_bytes::<N>()?;
+    let bytes = vote.signing_bytes()?;
     for (i, line) in lines.lines().map(str::trim).enumerate() {
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -223,7 +228,7 @@ fn tally<N: Network>(committee: &Committee<N>, vote: ProofSwitchVote, lines: &st
 impl Collected {
     fn check<N: Network>(&self, endpoint: Uri) -> Result<(u32, Tally<N>)> {
         let vote = parse_payload::<N>(&self.payload)?;
-        let state = Snapshot::<N>::read(endpoint, vote.system)?;
+        let state = Snapshot::<N>::read(endpoint, vote.control_key())?;
         state.check(&vote)?;
         let votes = tally(
             &state.committee,
@@ -240,7 +245,7 @@ impl ProofSwitch {
             Action::Status { endpoint } => {
                 let mut rows = Vec::new();
                 for system in ProofSystem::ALL {
-                    let s = Snapshot::<N>::read(endpoint.clone(), system)?;
+                    let s = Snapshot::<N>::read(endpoint.clone(), system.control_key())?;
                     rows.push(serde_json::json!({"system":system.name(),"height":s.height,"nonce":s.nonce,
                         "disabled":s.window.is_frozen_at(s.height),"start":s.window.start,"end":s.window.end,
                         "committee_id":s.committee.id(),"total_stake":s.committee.total_stake(),"quorum":s.committee.quorum_threshold()}));
@@ -249,11 +254,14 @@ impl ProofSwitch {
             }
             Action::Payload { endpoint, system, action, expires_in } => {
                 let system = ProofSystem::from_name(&system)?;
-                let s = Snapshot::<N>::read(endpoint, system)?;
                 let action = match action {
                     Change::Disable => ProofSwitchVote::ACTION_DISABLE,
                     Change::Enable => ProofSwitchVote::ACTION_ENABLE,
+                    Change::Freeze => ProofSwitchVote::ACTION_FREEZE,
+                    Change::Thaw => ProofSwitchVote::ACTION_THAW,
                 };
+                let control = ProofSwitchVote { network_id: N::ID, system, action, nonce: 0, expires: 0 };
+                let s = Snapshot::<N>::read(endpoint, control.control_key())?;
                 let vote = ProofSwitchVote {
                     network_id: N::ID,
                     system,
@@ -314,6 +322,12 @@ mod tests {
         assert!(parse_payload::<N>(&vote.literal()).is_err());
         vote.network_id = N::ID;
         vote.action = 3;
+        assert_eq!(parse_payload::<N>(&vote.literal())?, vote);
+        check_state::<N>(&vote, 80, 3, idle)?;
+        vote.action = 4;
+        check_state::<N>(&vote, 80, 3, disabled)?;
+        assert!(check_state::<N>(&vote, 80, 3, idle).is_err());
+        vote.action = 5;
         assert!(parse_payload::<N>(&vote.literal()).is_err());
         Ok(())
     }

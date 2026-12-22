@@ -191,10 +191,10 @@ impl KeyFile {
         let signature = match key {
             SigningKey::Legacy(key) => key.sign(&vote.to_fields::<N>()?, &mut rand::rng())?.to_string(),
             SigningKey::P521(key) => {
-                IdentitySignature::sign_vote(ZSigningKey::P521(&key), kem, &vote.signing_bytes::<N>()?)?.to_string()
+                IdentitySignature::sign_vote(ZSigningKey::P521(&key), kem, &vote.signing_bytes()?)?.to_string()
             }
             SigningKey::MlDsa65(key) => {
-                IdentitySignature::sign_vote(ZSigningKey::MlDsa65(&key), kem, &vote.signing_bytes::<N>()?)?.to_string()
+                IdentitySignature::sign_vote(ZSigningKey::MlDsa65(&key), kem, &vote.signing_bytes()?)?.to_string()
             }
         };
         let address = match identity {

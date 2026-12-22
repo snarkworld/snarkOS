@@ -14,6 +14,7 @@
 // limitations under the License.
 
 use crate::{MAX_SMALL_MESSAGE_SIZE, Message, MessageId};
+use snarkos_node_bft_events::BlockFragments;
 use snarkvm::prelude::{FromBytes, Network, ToBytes};
 
 use ::bytes::{Buf, BufMut, BytesMut};
@@ -34,6 +35,7 @@ pub fn frame_body_size(length_prefix: [u8; FRAME_LENGTH_PREFIX_SIZE]) -> usize {
 /// The codec used to decode and encode network `Message`s.
 pub struct MessageCodec<N: Network> {
     codec: LengthDelimitedCodec,
+    fragments: BlockFragments,
     /// Message IDs this codec refuses to decode, rejected the moment the ID is visible - before
     /// deserializing the message, regardless of whether it is otherwise well-formed and within
     /// its own size cap. Empty by default; see [`Self::excluding`].
@@ -64,6 +66,7 @@ impl<N: Network> MessageCodec<N> {
                 .length_field_length(FRAME_LENGTH_PREFIX_SIZE)
                 .little_endian()
                 .new_codec(),
+            fragments: BlockFragments::default(),
             excluded_ids: &[],
             _phantom: PhantomData,
         }
@@ -94,13 +97,21 @@ impl<N: Network> Encoder<Message<N>> for MessageCodec<N> {
     type Error = std::io::Error;
 
     fn encode(&mut self, message: Message<N>, dst: &mut BytesMut) -> Result<(), Self::Error> {
-        // Serialize the payload directly into dst.
+        let start = dst.len();
         message
             .write_le(&mut dst.writer())
             // This error should never happen, the conversion is for greater compatibility.
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "serialization error"))?;
 
-        let serialized_message = dst.split_to(dst.len()).freeze();
+        let serialized_message = dst.split_off(start).freeze();
+        if let Message::BlockResponse(response) = &message
+            && serialized_message.len() > MessageId::BlockResponse.max_size::<N>()
+            && self.max_frame_length() >= MessageId::BlockResponse.max_size::<N>()
+            && response.request.start_height.checked_add(1) == Some(response.request.end_height)
+            && N::identities_active(response.request.start_height)
+        {
+            return BlockFragments::write(&serialized_message, dst);
+        }
 
         self.codec.encode(serialized_message, dst)
     }
@@ -112,9 +123,20 @@ impl<N: Network> Decoder for MessageCodec<N> {
 
     fn decode(&mut self, source: &mut BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         // Decode a frame containing bytes belonging to a message.
-        let bytes = match self.codec.decode(source)? {
-            Some(bytes) => bytes,
-            None => return Ok(None),
+        let (bytes, reassembled) = loop {
+            let Some(frame) = self.codec.decode(source)? else { return Ok(None) };
+            if !self.fragments.pending_or_tagged(&frame) {
+                break (frame, false);
+            }
+            let limit = MessageId::BlockResponse.max_size::<N>();
+            if self.max_frame_length() < limit || self.excluded_ids.contains(&MessageId::BlockResponse) {
+                return Err(std::io::ErrorKind::InvalidData.into());
+            }
+            if let Some(bytes) =
+                self.fragments.accept(frame, MessageId::BlockResponse.as_u16(), limit, N::identities_active)?
+            {
+                break (bytes, true);
+            }
         };
 
         // Reject a message type this connection has no legitimate reason to ever receive - before
@@ -126,7 +148,9 @@ impl<N: Network> Decoder for MessageCodec<N> {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "message type is not permitted"));
         }
 
-        Self::Item::check_size(&bytes)?;
+        if !reassembled {
+            Self::Item::check_size(&bytes)?;
+        }
 
         // Convert the bytes to a message, or fail if it is not valid.
         let reader = bytes.reader();

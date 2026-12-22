@@ -11,7 +11,7 @@
 
 ## Transparent public transfers on a local devnet
 
-Cargo pins the matching [snarkVM revision](https://github.com/snarkworld/snarkVM/commit/4be9d64f2d823ce2893a7e7bae67fa30e8b9bb9a) for this development network. The validator wire format requires matching builds on every development node.
+Cargo pins the matching [snarkVM revision](https://github.com/snarkworld/snarkVM/commit/2cd99599761fab3d1724f6a84071b3ef8d121615) for this development network. The validator wire format requires matching builds on every development node.
 
 Derive fresh prototype identities for this build. For public-only accounts, `--public-tag` selects a 64-byte tag encoded as 128 hex digits. The default tag is zero. Use the same tag for derivation, payments, staking and `--dev-validator-public-tag` on validator restart. Keep nondefault tags with your backup. A public tag and a receiving address are mutually exclusive.
 
@@ -41,7 +41,9 @@ switch submit --payload "$payload" --signatures votes.txt --endpoint "$node" \
   --scheme p521 --private-key-file payer.key --broadcast --wait
 ```
 
-The tally counts each current validator once and reports invalid entries. Submission selects up to 64 verified signers by stake and requires quorum. The payer can be a separate funded account. A passing disable freezes Varuna proofs and deployments from the next block. Built-in payments and voting remain available. To re-enable proofs, create a fresh payload with `--action enable` and gather fresh signatures into a new file. The ARC-48 deployment-only vote is separate.
+The tally counts each current validator once and reports invalid entries. Submission selects up to 64 verified signers by stake and requires quorum. The payer can be a separate funded account. A passing disable freezes Varuna proofs and deployments from the next block. Built-in payments and voting remain available. To re-enable proofs, create a fresh payload with `--action enable` and gather fresh signatures into a new file. For a deployment-only vote, use `--action freeze` or `--action thaw`. These use the deployment control nonce. A new freeze starts 60 blocks after approval and ends 201,600 blocks after approval.
+
+Legacy voters sign the five fields of the typed literal. A short identity signs the function tag (12) and the 16 little-endian vote bytes under `Aleo_Sig_VoteMsg`. Regenerate identity signatures collected with the field-based prototype. The fee payer signs the complete body, including the count and signatures.
 
 ### Rehearsing a validator change
 
