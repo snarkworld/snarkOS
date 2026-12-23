@@ -65,7 +65,7 @@ pub struct TransactionsQueue<N: Network> {
     /// The executions and the proof-less executions, which compete by priority fee alone.
     pub executions: TransactionsQueueInner<N>,
     /// The protocol votes that pass on the committed state, at most one per vote message. The
-    /// message names the proof system, so votes on two systems do not share a place. They are
+    /// message names its control, so votes on two controls do not share a place. They are
     /// outside the queues: no priority fee evicts them, a full queue does not refuse them, and
     /// [`Self::take_votes`] gives them before any other transaction.
     votes: IndexMap<ProtocolVoteMessage, HeldVote<N>>,
@@ -477,12 +477,18 @@ pub(crate) mod tests {
     use snarkos_utilities::test_fixture::cached_fixture;
     use snarkvm::{
         ledger::{
-            block::{Fee, Input, IntentAction, IntentBody, ProoflessCall, SignedIntent, Transition},
+            block::{BuiltinAction, BuiltinBody, Fee, Input, ProoflessCall, SignedBuiltin, Transition},
             committee::{Committee, test_helpers::sample_committee_and_keys_for_round},
             test_helpers::{self, sample_proofless_execution_transaction, sample_proofless_execution_transaction_of},
         },
         prelude::{Address, MainnetV0, PrivateKey, Signature, TestRng, Uniform},
-        synthesizer::process::aleo_protocol_controls::{ProofSwitchVote, ProofSystem},
+        synthesizer::process::aleo_protocol_controls::{
+            ACTION_FREEZE,
+            FREEZE_DELAY,
+            FreezeVote,
+            ProofSwitchVote,
+            ProofSystem,
+        },
     };
 
     use std::sync::OnceLock;
@@ -583,7 +589,7 @@ pub(crate) mod tests {
     /// Returns the vote entry of the given key: its address and its signature over the vote message.
     pub(crate) fn sign_vote(
         key: &PrivateKey<CurrentNetwork>,
-        message: impl Into<ProtocolVoteMessage> + Copy,
+        message: impl Into<ProtocolVoteMessage>,
         rng: &mut TestRng,
     ) -> (Address<CurrentNetwork>, Signature<CurrentNetwork>) {
         let signature = key.sign(&message.into().to_fields::<CurrentNetwork>().unwrap(), rng).unwrap();
@@ -594,9 +600,10 @@ pub(crate) mod tests {
     /// member of [`sample_vote_committee`], with the given priority fee.
     pub(crate) fn sample_vote_transaction(
         rng: &mut TestRng,
-        message: impl Into<ProtocolVoteMessage> + Copy,
+        message: impl Into<ProtocolVoteMessage>,
         priority_fee: u64,
     ) -> Transaction<CurrentNetwork> {
+        let message = message.into();
         let entries = sample_vote_committee().1.iter().map(|key| sign_vote(key, message, rng)).collect();
         sample_vote_transaction_with_entries(rng, message, entries, priority_fee)
     }
@@ -605,35 +612,24 @@ pub(crate) mod tests {
     /// the given priority fee. One random key signs the transaction.
     pub(crate) fn sample_vote_transaction_with_entries(
         rng: &mut TestRng,
-        message: impl Into<ProtocolVoteMessage> + Copy,
+        message: impl Into<ProtocolVoteMessage>,
         entries: Vec<(Address<CurrentNetwork>, Signature<CurrentNetwork>)>,
         priority_fee: u64,
     ) -> Transaction<CurrentNetwork> {
         let key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
         let signer = Address::try_from(&key).unwrap();
-        let entries = entries
-            .into_iter()
-            .map(|(address, signature)| {
-                (
-                    snarkvm::console::account::ValidatorIdentity::Legacy(address),
-                    snarkvm::console::account::ValidatorSignature::Legacy(signature),
-                )
-            })
-            .collect();
-        let vote = ProtocolVote::new(message, entries).unwrap();
-        let mut body = IntentBody {
-            network: CurrentNetwork::ID,
-            genesis: Field::<CurrentNetwork>::rand(rng).into(),
-            state_root: Field::<CurrentNetwork>::rand(rng).into(),
-            expires_at: rng.random_range(1_000..u32::MAX),
+        let vote = ProtocolVote::new_legacy(message, entries).unwrap();
+        let body = BuiltinBody::new(
+            Field::<CurrentNetwork>::rand(rng).into(),
+            Field::<CurrentNetwork>::rand(rng).into(),
+            rng.random_range(1_000..u32::MAX),
             priority_fee,
-            base_fee: 0,
-            salt: rng.random(),
-            signer: snarkvm::ledger::block::BuiltinAddress::Legacy(signer),
-            action: IntentAction::ProtocolVote(Box::new(vote)),
-        };
-        body.base_fee = body.minimum_base_fee().unwrap();
-        Transaction::from_intent(SignedIntent::sign_legacy(body, &key, rng).unwrap()).unwrap()
+            rng.random(),
+            signer,
+            BuiltinAction::ProtocolVote(Box::new(vote)),
+        )
+        .unwrap();
+        Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &key, rng).unwrap()).unwrap()
     }
 
     /// Returns a vote message to disable proofs, on nonce 0. The messages of two indices differ in their expiry
@@ -645,6 +641,18 @@ pub(crate) mod tests {
             action: ProofSwitchVote::ACTION_DISABLE,
             nonce: 0,
             expires: 1_000_000 + index,
+        }
+    }
+
+    /// Returns a vote message to freeze deployments, on nonce 0. It agrees with the message that
+    /// [`sample_vote_message`] returns for index 0 on every member that both messages have.
+    pub(crate) fn sample_freeze_vote_message() -> FreezeVote {
+        FreezeVote {
+            network_id: CurrentNetwork::ID,
+            action: ACTION_FREEZE,
+            duration: FREEZE_DELAY + 1,
+            nonce: 0,
+            expires: 1_000_000,
         }
     }
 
@@ -1100,6 +1108,7 @@ pub(crate) mod tests {
     }
 
     /// A vote is held outside the queues, one per vote message. A second vote with a held message is given back.
+    /// A deployment freeze vote and a proof switch vote do not share a message, whatever their members.
     /// `take_votes` and `split_votes` give the votes that still pass, in the order of arrival, and the IDs of the
     /// others. A vote last tallied on the latest block passes without a tally.
     #[test]
@@ -1113,7 +1122,8 @@ pub(crate) mod tests {
             queued: Queued { transaction: transaction.clone(), on_verified: noop() },
             tallied_on,
         };
-        let messages = [0, 1, 2].map(sample_vote_message);
+        let messages: [ProtocolVoteMessage; 3] =
+            [sample_vote_message(0).into(), sample_vote_message(1).into(), sample_freeze_vote_message().into()];
         let [first_message, second_message, third_message] = messages;
         let first = sample_vote_transaction(&mut rng, first_message, 0);
         let replay = sample_vote_transaction(&mut rng, first_message, 0);
@@ -1121,25 +1131,16 @@ pub(crate) mod tests {
         let third = sample_vote_transaction(&mut rng, third_message, 0);
 
         // The held vote keeps the message: another vote with it is given back.
-        assert_eq!(
-            queue.try_insert_vote(first_message.into(), held(&first, old_tip)).ok(),
-            Some(QueueInsertion::Inserted)
-        );
-        assert!(queue.holds_vote(&first_message.into()) && !queue.holds_vote(&second_message.into()));
-        let given_back = queue.try_insert_vote(first_message.into(), held(&replay, old_tip)).err().unwrap();
+        assert_eq!(queue.try_insert_vote(first_message, held(&first, old_tip)).ok(), Some(QueueInsertion::Inserted));
+        assert!(queue.holds_vote(&first_message) && !queue.holds_vote(&second_message));
+        let given_back = queue.try_insert_vote(first_message, held(&replay, old_tip)).err().unwrap();
         assert_eq!(given_back.transaction.id(), replay.id());
         // A transaction in the memory pool already is a duplicate, and holds no message.
-        assert_eq!(
-            queue.try_insert_vote(second_message.into(), held(&first, old_tip)).ok(),
-            Some(QueueInsertion::Duplicate)
-        );
-        assert!(!queue.holds_vote(&second_message.into()));
-        assert_eq!(
-            queue.try_insert_vote(second_message.into(), held(&second, old_tip)).ok(),
-            Some(QueueInsertion::Inserted)
-        );
-        assert_eq!(queue.try_insert_vote(third_message.into(), held(&third, tip)).ok(), Some(QueueInsertion::Inserted));
-        assert!(messages.iter().all(|message| queue.holds_vote(&(*message).into())));
+        assert_eq!(queue.try_insert_vote(second_message, held(&first, old_tip)).ok(), Some(QueueInsertion::Duplicate));
+        assert!(!queue.holds_vote(&second_message));
+        assert_eq!(queue.try_insert_vote(second_message, held(&second, old_tip)).ok(), Some(QueueInsertion::Inserted));
+        assert_eq!(queue.try_insert_vote(third_message, held(&third, tip)).ok(), Some(QueueInsertion::Inserted));
+        assert!(messages.iter().all(|message| queue.holds_vote(message)));
         assert!(queue.contains(&first.id()) && queue.contains(&second.id()) && !queue.contains(&replay.id()));
         assert_eq!(queue.num_votes(), 3);
         assert_eq!((queue.deployments.len(), queue.executions.len()), (0, 0));
@@ -1151,8 +1152,8 @@ pub(crate) mod tests {
         // Only the second vote still passes its tally. The third was tallied on the latest block, so it passes
         // without a tally.
         let (passing, dropped) = TransactionsQueue::split_votes(queue.take_votes(), tip, |vote| {
-            assert_ne!(vote.vote, third_message.into());
-            vote.vote == second_message.into()
+            assert_ne!(vote.vote, third_message);
+            vote.vote == second_message
         });
         let passing = passing.iter().map(|queued| queued.transaction.id()).collect::<Vec<_>>();
         assert_eq!(passing, vec![second.id(), third.id()]);
@@ -1160,7 +1161,7 @@ pub(crate) mod tests {
         assert_eq!(queue.num_votes(), 0);
         assert!(!queue.contains(&first.id()) && !queue.contains(&second.id()));
         // The message is free again.
-        assert!(queue.try_insert_vote(first_message.into(), held(&replay, old_tip)).is_ok());
+        assert!(queue.try_insert_vote(first_message, held(&replay, old_tip)).is_ok());
         let (passing, dropped) = TransactionsQueue::split_votes(queue.take_votes(), tip, |_| true);
         assert_eq!((passing.len(), dropped.len()), (1, 0));
     }

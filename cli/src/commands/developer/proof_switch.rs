@@ -14,383 +14,926 @@
 // limitations under the License.
 
 use super::{
-    Developer,
-    transfer_public::{IntentOptions, KeyFile},
+    protocol_vote::{
+        DEFAULT_EXPIRES_IN,
+        EndpointArgs,
+        MIN_EXPIRES_IN,
+        SubmissionForm,
+        TRANSACTION_EXPIRES_IN_HELP,
+        Tally,
+        VoteArgs,
+        activation,
+        endpoint_uri,
+        fetch_committee,
+        fetch_height,
+        fetch_nonce,
+        get_mapping_value,
+        parse_signature_lines,
+        payload_instructions,
+        submit_protocol_vote,
+    },
+    transfer_public::{ProoflessOptions, ensure_transaction_expires_in},
 };
-use crate::helpers::args::prepare_endpoint;
-use anyhow::{Context, Result, bail, ensure};
-use clap::{Args, Parser, Subcommand, ValueEnum};
-use indexmap::IndexMap;
+
 use snarkvm::{
     console::account::{ValidatorIdentity, ValidatorSignature},
-    ledger::{
-        block::{
-            FreezeVote,
-            IntentAction,
-            MAX_PROTOCOL_VOTE_ENTRIES,
-            ProofSwitchVote,
-            ProofSystem,
-            ProtocolVote,
-            ProtocolVoteMessage,
-        },
-        committee::Committee,
-    },
-    prelude::{Literal, Network, Plaintext, TAddress, Value},
+    ledger::{block::PROOF_SWITCH_CONSENSUS_VERSION, committee::Committee},
+    prelude::Network,
     synthesizer::process::aleo_protocol_controls::{
         FREEZE_MAPPING,
         FreezeWindow,
         NONCE_MAPPING,
         PROTOCOL_CONTROLS_PROGRAM_ID,
+        ProofSwitchVote,
+        ProofSystem,
+        control_key,
+        is_proof_switch_enforced,
     },
 };
-use std::{fs, path::PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use clap::{Parser, Subcommand, ValueEnum};
+#[cfg(test)]
+use snarkvm::prelude::Address;
 use ureq::http::Uri;
 
+/// The help of `--payload`. A payload holds the name of its proof system in single quotes, so a shell
+/// takes it whole only inside double quotes.
+const PAYLOAD_HELP: &str = "The payload the validators signed, as `payload` printed it. Put it inside double quotes, because it holds the name of the proof system in single quotes: \"{ aleo_proof_switch: true, network_id: 0u16, system: 'varuna', action: 1u8, nonce: 0u64, expires: 25000000u32 }\"";
+
+/// Prepares, tallies and submits signed votes on the switch of one proof system, or shows the switch of
+/// every proof system. A disable that passes stops the acceptance of every proof of that system from
+/// the next block, until an enable passes.
+///
+/// Validators do not send transactions. Each signs the payload printed by `payload` with
+/// `snarkos account sign`; anyone collects the signatures, checks them with `tally`, and submits them
+/// in one built-in transaction with `submit`, paying its fee. The submission carries no proof.
 #[derive(Debug, Parser)]
 pub struct ProofSwitch {
-    #[command(subcommand)]
-    command: Action,
+    #[clap(subcommand)]
+    command: ProofSwitchCommand,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum Change {
+/// The action of a vote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum Action {
+    /// Stop the acceptance of the proofs of the system, until an enable vote passes.
     Disable,
+    /// Restore the acceptance of the proofs of the system.
     Enable,
 }
 
-#[derive(Debug, Args)]
-struct Collected {
-    /// The exact vote literal distributed to validators.
-    #[arg(long)]
-    payload: String,
-    /// File containing one address and signature per line.
-    #[arg(long)]
-    signatures: PathBuf,
+impl Action {
+    const fn code(self) -> u8 {
+        match self {
+            Self::Disable => ProofSwitchVote::ACTION_DISABLE,
+            Self::Enable => ProofSwitchVote::ACTION_ENABLE,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
-enum Action {
-    /// Show the current switch, nonce and committee quorum.
-    Status {
-        #[arg(short, long)]
-        endpoint: Uri,
-    },
-    /// Prepare a vote on the current nonce for distribution to validators.
-    Payload {
-        #[arg(short, long)]
-        endpoint: Uri,
-        #[arg(long, default_value = "varuna")]
-        system: String,
-        #[arg(long, value_enum)]
-        action: Change,
-        #[arg(long, default_value_t = 28_800)]
-        expires_in: u32,
-    },
-    /// Sign a vote offline and print one address and signature.
+enum ProofSwitchCommand {
+    /// Sign a vote payload with a validator key file.
     Sign {
         #[arg(long)]
         payload: String,
         #[command(flatten)]
-        key: KeyFile,
+        key: super::transfer_public::KeyFile,
     },
-    /// Verify collected votes against the current committee without submitting.
+    /// Print the switch and the vote nonce of every proof system, and the committee's quorum threshold.
+    Status {
+        #[clap(flatten)]
+        endpoint: EndpointArgs,
+    },
+    /// Print the payload validators sign for a vote on the current nonce of a proof system, and the
+    /// command to sign it.
+    Payload {
+        /// The name of the proof system to vote on. `status` lists the names.
+        #[clap(long, default_value = ProofSystem::Varuna.name(), value_parser = parse_proof_system)]
+        system: ProofSystem,
+        /// The action to vote on.
+        #[clap(long, value_enum)]
+        action: Action,
+        /// The number of blocks, from the latest block, for which the signatures stay valid. At least 100.
+        #[clap(long, default_value_t = DEFAULT_EXPIRES_IN)]
+        expires_in: u32,
+        #[clap(flatten)]
+        endpoint: EndpointArgs,
+    },
+    /// Check collected signatures against the latest committee, and sum their stake. Sends nothing.
+    #[command(mut_arg("payload", |arg| arg.help(PAYLOAD_HELP)))]
     Tally {
-        #[arg(short, long)]
-        endpoint: Uri,
-        #[command(flatten)]
-        votes: Collected,
+        #[clap(flatten)]
+        votes: VoteArgs,
+        #[clap(flatten)]
+        endpoint: EndpointArgs,
     },
-    /// Pay for a protocol_vote transaction containing the verified quorum.
+    /// Submit collected signatures that reach the quorum threshold, in one built-in transaction you pay for.
+    #[command(
+        mut_arg("payload", |arg| arg.help(PAYLOAD_HELP)),
+        mut_arg("expires_in", |arg| arg.long("transaction-expires-in").value_name("TRANSACTION_EXPIRES_IN").help(TRANSACTION_EXPIRES_IN_HELP)),
+        mut_arg("private_key", |arg| arg.help("The private key that signs the submission and pays its fee. It need not be a validator's")),
+        mut_arg("private_key_file", |arg| arg.help("Specify the path to a file containing the private key that signs the submission and pays its fee")),
+        mut_arg("dev_key", |arg| arg.help("Use a developer validator key to sign the submission")),
+        mut_arg("wait", |arg| arg.help("Wait for the submission to be accepted by the network, and fail if it is rejected. Requires --broadcast"))
+    )]
     Submit {
-        #[command(flatten)]
-        votes: Collected,
-        #[command(flatten)]
-        payer: Box<IntentOptions>,
-        /// Limit the lifetime of the submission independently of the vote.
-        #[arg(long, conflicts_with_all = ["expires_at","expires_in"])]
-        transaction_expires_in: Option<u32>,
+        #[clap(flatten)]
+        votes: VoteArgs,
+        #[clap(flatten)]
+        options: Box<ProoflessOptions>,
     },
-}
-
-fn parse_payload<N: Network>(text: &str) -> Result<ProofSwitchVote> {
-    let vote = ProofSwitchVote::parse::<N>(text)?;
-    vote.validate()?;
-    ensure!(vote.network_id == N::ID, "Vote belongs to another network");
-    ensure!(vote.expires > 0, "Vote has no valid block height");
-    Ok(vote)
-}
-
-fn check_state<N: Network>(vote: &ProofSwitchVote, candidate: u32, nonce: u64, window: FreezeWindow) -> Result<()> {
-    vote.validate()?;
-    ensure!(vote.network_id == N::ID, "Vote belongs to another network");
-    ensure!(vote.nonce == nonce, "Stale vote nonce, expected {nonce}");
-    ensure!(candidate < vote.expires, "Vote expires before it can be included");
-    nonce.checked_add(1).context("Control nonce overflow")?;
-    window.apply_vote(vote, candidate)?;
-    Ok(())
-}
-
-struct Snapshot<N: Network> {
-    height: u32,
-    nonce: u64,
-    window: FreezeWindow,
-    committee: Committee<N>,
-}
-
-impl<N: Network> Snapshot<N> {
-    fn read(endpoint: Uri, control_key: u8) -> Result<Self> {
-        let endpoint = prepare_endpoint(endpoint)?;
-        let tip =
-            || Developer::http_get_json::<N, u32>(&endpoint, "block/height/latest")?.context("Missing chain height");
-        let key = format!("{control_key}u8");
-        let read = |mapping| Developer::get_mapping_value::<N>(&endpoint, PROTOCOL_CONTROLS_PROGRAM_ID, mapping, &key);
-        // Bracket current-state reads so a block cannot change the nonce or membership mid-tally.
-        for _ in 0..5 {
-            let height = tip()?;
-            let nonce = match read(NONCE_MAPPING)? {
-                Some(Value::Plaintext(Plaintext::Literal(Literal::U64(n), _))) => *n,
-                None => 0,
-                Some(_) => bail!("Unexpected protocol control nonce"),
-            };
-            let window = read(FREEZE_MAPPING)?.as_ref().map(FreezeWindow::from_value).transpose()?.unwrap_or_default();
-            let committee = Developer::http_get_json::<N, Committee<N>>(&endpoint, "committee/latest")?
-                .context("Missing committee")?;
-            if tip()? == height {
-                return Ok(Self { height, nonce, window, committee });
-            }
-        }
-        bail!("Could not read the protocol control and committee at a single height")
-    }
-
-    fn check(&self, vote: &ProofSwitchVote) -> Result<()> {
-        check_state::<N>(vote, self.height.checked_add(1).context("No next block")?, self.nonce, self.window)
-    }
-}
-
-fn parse_entry<N: Network>(line: &str) -> Result<(ValidatorIdentity<N>, ValidatorSignature<N>)> {
-    let mut parts = line.split_whitespace();
-    let (Some(address), Some(sig), None) = (parts.next(), parts.next(), parts.next()) else {
-        bail!("Expected <address> <signature>")
-    };
-    if address.len() == TAddress::TEXT_LENGTH {
-        Ok((ValidatorIdentity::Transparent(address.parse()?), ValidatorSignature::Transparent(sig.parse()?)))
-    } else {
-        Ok((ValidatorIdentity::Legacy(address.parse()?), ValidatorSignature::Legacy(sig.parse()?)))
-    }
-}
-
-pub(super) struct Tally<N: Network> {
-    payload: ProtocolVote<N>,
-    stake: u64,
-    threshold: u64,
-    problems: Vec<String>,
-}
-
-impl<N: Network> Tally<N> {
-    pub(super) fn report(&self, height: u32) -> String {
-        serde_json::json!({"height":height,"signers":self.payload.entries.len(),"signed_stake":self.stake,"threshold":self.threshold,"quorum":self.quorum(),"problems":self.problems}).to_string()
-    }
-
-    pub(super) fn submit(
-        self,
-        height: u32,
-        mut payer: IntentOptions,
-        transaction_expires_in: Option<u32>,
-    ) -> Result<String> {
-        for problem in &self.problems {
-            eprintln!("{problem}");
-        }
-        ensure!(self.quorum(), "Insufficient signed stake ({} of {} required)", self.stake, self.threshold);
-        let expiry = match payer.expires_at {
-            Some(h) => h,
-            None => height
-                .checked_add(
-                    transaction_expires_in
-                        .or(payer.expires_in)
-                        .unwrap_or(super::transfer_public::DEFAULT_EXPIRY_BLOCKS),
-                )
-                .context("Transaction expiry exceeds u32")?,
-        };
-        payer.expires_at = Some(expiry.min(self.payload.vote.expires()));
-        payer.submit(IntentAction::ProtocolVote(Box::new(self.payload)), "protocol_vote")
-    }
-
-    fn quorum(&self) -> bool {
-        self.stake >= self.threshold
-    }
-}
-
-fn tally<N: Network>(committee: &Committee<N>, vote: impl Into<ProtocolVoteMessage>, lines: &str) -> Result<Tally<N>> {
-    let vote = vote.into();
-    let mut valid = IndexMap::new();
-    let mut problems = Vec::new();
-    let fields = vote.to_fields::<N>()?;
-    let bytes = vote.signing_bytes()?;
-    for (i, line) in lines.lines().map(str::trim).enumerate() {
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Ok((id, sig)) = parse_entry::<N>(line) else {
-            problems.push(format!("Line {} has an invalid address or signature encoding", i + 1));
-            continue;
-        };
-        if !committee.is_committee_member(id) {
-            problems.push(format!("{id} is outside the committee"));
-        } else if valid.contains_key(&id) {
-            problems.push(format!("Duplicate vote from {id}"));
-        } else {
-            let verified = match (&id, &sig) {
-                (ValidatorIdentity::Legacy(a), ValidatorSignature::Legacy(s)) => s.verify(a, &fields),
-                (ValidatorIdentity::Transparent(a), ValidatorSignature::Transparent(s)) => s.verify_vote(*a, &bytes),
-                _ => false,
-            };
-            if verified {
-                valid.insert(id, sig);
-            } else {
-                problems.push(format!("Invalid vote signature from {id}"));
-            }
-        }
-    }
-    valid.sort_by_cached_key(|id, _| std::cmp::Reverse(committee.get_stake(*id)));
-    let entries: Vec<_> = valid.into_iter().take(MAX_PROTOCOL_VOTE_ENTRIES).collect();
-    let stake = entries.iter().map(|(id, _)| committee.get_stake(*id)).sum();
-    let payload = ProtocolVote::new(vote, entries)?;
-    Ok(Tally { payload, stake, threshold: committee.quorum_threshold(), problems })
-}
-
-pub(super) fn freeze_tally<N: Network>(endpoint: Uri, vote: FreezeVote, signatures: &str) -> Result<(u32, Tally<N>)> {
-    use snarkvm::synthesizer::process::aleo_protocol_controls::{DEPLOYMENT_FREEZE_KEY, apply_freeze_vote};
-    let state = Snapshot::<N>::read(endpoint, DEPLOYMENT_FREEZE_KEY)?;
-    let candidate = state.height.checked_add(1).context("No next block")?;
-    apply_freeze_vote::<N>(&vote, candidate, state.nonce, state.window)
-        .context("Invalid, stale or expired deployment freeze vote")?;
-    let lines = fs::read_to_string(signatures).context("Cannot read collected votes")?;
-    Ok((state.height, tally(&state.committee, vote, &lines)?))
-}
-
-impl Collected {
-    fn check<N: Network>(&self, endpoint: Uri) -> Result<(u32, Tally<N>)> {
-        let vote = parse_payload::<N>(&self.payload)?;
-        let state = Snapshot::<N>::read(endpoint, vote.system.control_key())?;
-        state.check(&vote)?;
-        let votes = tally(
-            &state.committee,
-            vote,
-            &fs::read_to_string(&self.signatures).context("Cannot read collected votes")?,
-        )?;
-        Ok((state.height, votes))
-    }
 }
 
 impl ProofSwitch {
+    /// Runs the proof switch subcommand.
     pub fn parse<N: Network>(self) -> Result<String> {
         match self.command {
-            Action::Status { endpoint } => {
-                let mut rows = Vec::new();
-                for system in ProofSystem::ALL {
-                    let s = Snapshot::<N>::read(endpoint.clone(), system.control_key())?;
-                    rows.push(serde_json::json!({"system":system.name(),"height":s.height,"nonce":s.nonce,
-                        "disabled":s.window.is_frozen_at(s.height),"start":s.window.start,"end":s.window.end,
-                        "committee_id":s.committee.id(),"total_stake":s.committee.total_stake(),"quorum":s.committee.quorum_threshold()}));
-                }
-                Ok(serde_json::to_string(&rows)?)
+            ProofSwitchCommand::Sign { payload, key } => key.sign_vote::<N>(&parse_vote::<N>(&payload)?.into()),
+            ProofSwitchCommand::Status { endpoint } => status::<N>(&endpoint.endpoint),
+            ProofSwitchCommand::Payload { system, action, expires_in, endpoint } => {
+                payload::<N>(&endpoint.endpoint, system, action, expires_in)
             }
-            Action::Payload { endpoint, system, action, expires_in } => {
-                let system = ProofSystem::from_name(&system)?;
-                let action = match action {
-                    Change::Disable => ProofSwitchVote::ACTION_DISABLE,
-                    Change::Enable => ProofSwitchVote::ACTION_ENABLE,
-                };
-                let s = Snapshot::<N>::read(endpoint, system.control_key())?;
-                let vote = ProofSwitchVote {
-                    network_id: N::ID,
-                    system,
-                    action,
-                    nonce: s.nonce,
-                    expires: s.height.checked_add(expires_in).context("Vote expiry exceeds u32")?,
-                };
-                s.check(&vote)?;
-                Ok(vote.literal())
+            ProofSwitchCommand::Tally { votes, endpoint } => {
+                Ok(tally_from_node::<N>(&endpoint_uri::<N>(&endpoint.endpoint)?, &votes)?.report())
             }
-            Action::Sign { payload, key } => key.sign_vote::<N>(&parse_payload::<N>(&payload)?.into()),
-            Action::Tally { endpoint, votes } => {
-                let (height, t) = votes.check::<N>(endpoint)?;
-                Ok(t.report(height))
-            }
-            Action::Submit { payer, votes, transaction_expires_in } => {
-                let (height, t) = votes.check::<N>(payer.endpoint.clone())?;
-                t.submit(height, *payer, transaction_expires_in)
-            }
+            ProofSwitchCommand::Submit { votes, options } => submit::<N>(&votes, &options),
         }
     }
+}
+
+/// Returns the names of the proof systems, in the order of their control keys.
+fn proof_system_names() -> String {
+    ProofSystem::ALL.map(|system| system.name()).join(", ")
+}
+
+/// Parses the name of a proof system. An unknown name is refused with the names that exist.
+fn parse_proof_system(name: &str) -> Result<ProofSystem> {
+    ProofSystem::from_name(name)
+        .map_err(|_| anyhow!("unknown proof system '{name}'; the proof systems are: {}", proof_system_names()))
+}
+
+/// Names the transactions that rest on a proof system: the ones a disable of the system refuses.
+const fn transactions_of(system: ProofSystem) -> &'static str {
+    match system {
+        ProofSystem::Varuna => "deployments, executions and fee transactions",
+    }
+}
+
+/// Parses a payload and checks it as the node will: the exact form, a known proof system, this
+/// network, and a known action.
+fn parse_vote<N: Network>(literal: &str) -> Result<ProofSwitchVote> {
+    let vote = ProofSwitchVote::parse::<N>(literal).with_context(|| {
+        format!(
+            "The payload is not a vote on the switch of a proof system ({}). On a command line, put it inside double quotes: it holds the name of the proof system in single quotes",
+            proof_system_names()
+        )
+    })?;
+    ensure!(vote.network_id == N::ID, "The payload is for network {}, not {}", vote.network_id, N::ID);
+    vote.validate()?;
+    Ok(vote)
+}
+
+/// Describes a vote's action.
+fn describe(vote: &ProofSwitchVote) -> String {
+    let system = vote.system;
+    match vote.disables() {
+        true => format!(
+            "disable the proof system `{system}` from the block after the vote passes, until an enable vote passes"
+        ),
+        false => format!("enable the proof system `{system}` from the block after the vote passes"),
+    }
+}
+
+/// Checks each signature over the vote against `committee` (see [`Tally::new`]), for a submission in a
+/// `protocol_vote` built-in transaction.
+fn tally<N: Network>(
+    committee: Committee<N>,
+    vote: ProofSwitchVote,
+    entries: Vec<(ValidatorIdentity<N>, ValidatorSignature<N>)>,
+) -> Result<Tally<N>> {
+    Tally::new(committee, vote, describe(&vote), SubmissionForm::Builtin, entries)
+}
+
+/// Checks the vote against the state of its proof system's switch that a node reported, as the node
+/// will for the block at `next_height`: the vote is for the current nonce, has not expired, and changes
+/// the state.
+fn ensure_vote_is_current(vote: &ProofSwitchVote, nonce: u64, window: FreezeWindow, next_height: u32) -> Result<()> {
+    ensure!(vote.nonce == nonce, "The payload is for nonce {}, but the current nonce is {nonce}", vote.nonce);
+    ensure!(
+        next_height < vote.expires,
+        "The payload expired: it is valid before block {}, and the next block is {next_height}",
+        vote.expires
+    );
+    // A disable is a change while no disable is in force or pending; an enable while one is.
+    let disabled = window.is_policy_active_at(next_height);
+    let system = vote.system;
+    match (vote.disables(), disabled) {
+        (true, true) => {
+            bail!("The proof system `{system}` is already disabled: a vote to disable it would be rejected")
+        }
+        (false, false) => bail!("The proof system `{system}` is not disabled: a vote to enable it would be rejected"),
+        _ => Ok(()),
+    }
+}
+
+/// Parses the payload, checks it against the node's height and the nonce and switch of the payload's
+/// proof system, reads the signatures file, and tallies it against the latest committee.
+fn tally_from_node<N: Network>(endpoint: &Uri, votes: &VoteArgs) -> Result<Tally<N>> {
+    let vote = parse_vote::<N>(&votes.payload)?;
+    let text =
+        std::fs::read_to_string(&votes.signatures).with_context(|| format!("Failed to read {}", votes.signatures))?;
+    let entries = parse_signature_lines::<N>(&text)?;
+    let next_height = fetch_height::<N>(endpoint)?.saturating_add(1);
+    let (nonce, window) =
+        (fetch_nonce::<N>(endpoint, &mapping_key::<N>(vote.system))?, fetch_switch::<N>(endpoint, vote.system)?);
+    ensure_vote_is_current(&vote, nonce, window, next_height)?;
+    tally(fetch_committee::<N>(endpoint)?, vote, entries)
+}
+
+/// Prints the payload for a vote on the current nonce of the given proof system.
+fn payload<N: Network>(endpoint: &str, system: ProofSystem, action: Action, expires_in: u32) -> Result<String> {
+    // Check the expiry before querying the node.
+    ensure!(
+        expires_in >= MIN_EXPIRES_IN,
+        "--expires-in must be at least {MIN_EXPIRES_IN} blocks, to leave time to collect and submit the signatures"
+    );
+    let endpoint = endpoint_uri::<N>(endpoint)?;
+    let nonce = fetch_nonce::<N>(&endpoint, &mapping_key::<N>(system))?;
+    let height = fetch_height::<N>(&endpoint)?;
+    let expires = height.checked_add(expires_in).ok_or_else(|| anyhow!("--expires-in is too large"))?;
+    let vote = ProofSwitchVote { network_id: N::ID, system, action: action.code(), nonce, expires };
+    Ok(payload_instructions(&vote.literal(), N::ID))
+}
+
+/// Tallies the signatures, refuses to send them short of the quorum threshold or before the switch
+/// version, and sends them in one `protocol_vote` built-in transaction.
+fn submit<N: Network>(votes: &VoteArgs, options: &ProoflessOptions) -> Result<String> {
+    ensure_transaction_expires_in(options.expires_in, "--transaction-expires-in")?;
+    let endpoint = endpoint_uri::<N>(&options.endpoint)?;
+    let height = fetch_height::<N>(&endpoint)?;
+    ensure_votes_accepted::<N>(height)?;
+    let tally = tally_from_node::<N>(&endpoint, votes)?;
+    submit_protocol_vote(&tally, options, &endpoint, height)
+}
+
+/// Returns `k`, the key of the proof system in the mappings of `aleo_protocol_controls.aleo`: its control key.
+fn mapping_key<N: Network>(system: ProofSystem) -> String {
+    control_key::<N>(system.control_key()).to_string()
+}
+
+/// Reads `aleo_protocol_controls.aleo/freeze[k]`, where `k` is the control key of the proof system.
+/// Before the first vote on the switch of that system, it is the default window, which disables nothing.
+fn fetch_switch<N: Network>(endpoint: &Uri, system: ProofSystem) -> Result<FreezeWindow> {
+    match get_mapping_value::<N>(endpoint, FREEZE_MAPPING, &mapping_key::<N>(system))? {
+        Some(value) => FreezeWindow::from_value(&value),
+        None => Ok(FreezeWindow::default()),
+    }
+}
+
+/// Fails unless the block after the latest one, at `height`, accepts a vote submission.
+fn ensure_votes_accepted<N: Network>(height: u32) -> Result<()> {
+    let next_height = height.saturating_add(1);
+    ensure!(
+        is_proof_switch_enforced::<N>(next_height),
+        "The network accepts votes on the proof switch from {}; the next block is {next_height}",
+        activation::<N>(PROOF_SWITCH_CONSENSUS_VERSION)
+    );
+    Ok(())
+}
+
+/// Prints the switch and the nonce of every proof system, and the committee's quorum threshold.
+fn status<N: Network>(endpoint: &str) -> Result<String> {
+    let endpoint = endpoint_uri::<N>(endpoint)?;
+    let height = fetch_height::<N>(&endpoint)?;
+    let mut systems = Vec::with_capacity(ProofSystem::ALL.len());
+    for system in ProofSystem::ALL {
+        systems.push((
+            system,
+            fetch_switch::<N>(&endpoint, system)?,
+            fetch_nonce::<N>(&endpoint, &mapping_key::<N>(system))?,
+        ));
+    }
+    let committee = fetch_committee::<N>(&endpoint)?;
+    Ok(status_report::<N>(height, &systems, &committee))
+}
+
+/// Formats the status for the given node state: the switch window and the nonce of each proof system.
+fn status_report<N: Network>(
+    height: u32,
+    systems: &[(ProofSystem, FreezeWindow, u64)],
+    committee: &Committee<N>,
+) -> String {
+    let mut lines = vec![format!("Latest height: {height}")];
+    let next_height = height.saturating_add(1);
+    if !is_proof_switch_enforced::<N>(next_height) {
+        lines.push(format!(
+            "The proof switch is not active yet: votes can be submitted from {}",
+            activation::<N>(PROOF_SWITCH_CONSENSUS_VERSION)
+        ));
+    }
+    for (system, window, nonce) in systems {
+        let key = system.control_key();
+        lines.push(format!("Proof system `{system}`:"));
+        lines.push(format!(
+            "  {PROTOCOL_CONTROLS_PROGRAM_ID}/{FREEZE_MAPPING}[{key}u8]: {{ start: {}u32, end: {}u32 }}",
+            window.start, window.end
+        ));
+        lines.push(match window {
+            window if window.is_frozen_at(next_height) => format!(
+                "  Disabled since block {}, until an enable vote passes: {} are refused",
+                window.start,
+                transactions_of(*system)
+            ),
+            window if window.is_policy_active_at(next_height) => {
+                format!("  A disable has passed: `{system}` is disabled from block {}", window.start)
+            }
+            _ => "  Enabled".to_string(),
+        });
+        lines.push(format!("  Vote nonce ({NONCE_MAPPING}[{key}u8]): {nonce}"));
+    }
+    lines.push(format!(
+        "Committee: {} members, stake {}; a vote needs signatures holding {}",
+        committee.members().len(),
+        committee.total_stake(),
+        committee.quorum_threshold()
+    ));
+    for (address, (stake, _, _)) in committee.members() {
+        lines.push(format!("  {address} ({stake} microcredits)"));
+    }
+    lines.push("Votes are signed off chain; check collected signatures with `tally`.".to_string());
+    lines.join("\n")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use snarkvm::prelude::{PrivateKey, TestnetV0 as N};
-    use std::io::Write;
+    use super::{
+        super::protocol_vote::tests::{UNIT, sample_committee, sample_submission, stub_node},
+        *,
+    };
+    use crate::helpers::dev::get_development_key;
+    use snarkvm::{
+        ledger::block::{BuiltinAction, Transaction},
+        prelude::{FromBytes, MainnetV0, PrivateKey, TestRng, ToBytes, Value},
+    };
 
-    fn sample() -> ProofSwitchVote {
-        ProofSwitchVote { network_id: N::ID, system: ProofSystem::Varuna, action: 1, nonce: 3, expires: 81 }
-    }
+    use std::{io::Write, str::FromStr};
 
-    #[test]
-    fn rejects_stale_wrong_network_and_redundant_votes() -> Result<()> {
-        let mut vote = sample();
-        let idle = FreezeWindow::default();
-        let disabled = FreezeWindow { start: 81, end: u32::MAX };
-        check_state::<N>(&vote, 80, 3, idle)?;
-        assert!(check_state::<N>(&vote, 81, 3, idle).is_err());
-        assert!(check_state::<N>(&vote, 80, 4, idle).is_err());
-        assert!(check_state::<N>(&vote, 80, 3, disabled).is_err());
-        vote.action = 2;
-        assert!(check_state::<N>(&vote, 80, 3, idle).is_err());
-        check_state::<N>(&vote, 80, 3, disabled)?;
-        vote.network_id = 0;
-        assert!(parse_payload::<N>(&vote.literal()).is_err());
-        vote.network_id = N::ID;
-        for reserved in [3, 4, 5] {
-            vote.action = reserved;
-            assert!(parse_payload::<N>(&vote.literal()).is_err());
+    type CurrentNetwork = MainnetV0;
+
+    /// The vote message of ARC-53: a disable of `varuna` on mainnet, at nonce 0.
+    const ARC_LITERAL: &str = "{ aleo_proof_switch: true, network_id: 0u16, system: 'varuna', action: 1u8, nonce: 0u64, expires: 25000000u32 }";
+
+    fn sample_vote() -> ProofSwitchVote {
+        ProofSwitchVote {
+            network_id: CurrentNetwork::ID,
+            system: ProofSystem::Varuna,
+            action: ProofSwitchVote::ACTION_DISABLE,
+            nonce: 3,
+            expires: 1_000_000,
         }
-        Ok(())
+    }
+
+    /// Returns the routes of a node at the given height, with the given switch window and nonce of
+    /// `system`, and the given committee. A window of `None` is a switch that no vote has written.
+    fn node_routes(
+        height: u32,
+        system: ProofSystem,
+        window: Option<FreezeWindow>,
+        nonce: Option<u64>,
+        committee: &Committee<CurrentNetwork>,
+    ) -> Vec<(String, String)> {
+        let key = system.control_key();
+        let window = window.map(|window| window.to_value::<CurrentNetwork>().unwrap());
+        let nonce = nonce.map(|nonce| Value::<CurrentNetwork>::from_str(&format!("{nonce}u64")).unwrap());
+        vec![
+            ("block/height/latest".to_string(), height.to_string()),
+            (format!("mapping/{FREEZE_MAPPING}/{key}u8"), serde_json::to_string(&window).unwrap()),
+            (format!("mapping/{NONCE_MAPPING}/{key}u8"), serde_json::to_string(&nonce).unwrap()),
+            ("committee/latest".to_string(), serde_json::to_string(committee).unwrap()),
+        ]
+    }
+
+    /// Runs `snarkos developer proof-switch` with the given arguments, as the command line does.
+    fn run(args: &[&str]) -> Result<String> {
+        use crate::commands::CLI;
+        CLI::try_parse_from([&["snarkos", "developer", "proof-switch"], args].concat())?.command.parse()
     }
 
     #[test]
-    fn submit_parses_payer_and_separates_expiries() -> Result<()> {
-        let literal = sample().literal();
-        let args = [
-            "proof-switch",
+    fn test_parse_vote() {
+        let vote = sample_vote();
+        let literal = vote.literal();
+        assert_eq!(parse_vote::<CurrentNetwork>(&literal).unwrap(), vote);
+        // The literal holds single quotes, so the sign command puts it inside double quotes.
+        let instructions = payload_instructions(&literal, CurrentNetwork::ID);
+        assert!(instructions.contains(&format!("--message \"{literal}\"")), "{instructions}");
+        assert_eq!(parse_vote::<CurrentNetwork>(ARC_LITERAL).unwrap(), ProofSwitchVote {
+            nonce: 0,
+            expires: 25_000_000,
+            ..vote
+        });
+        // Another network, or an action the node refuses, is refused.
+        let testnet = ProofSwitchVote { network_id: 1, ..vote }.literal();
+        assert!(parse_vote::<CurrentNetwork>(&testnet).is_err());
+        let reserved = ProofSwitchVote { action: 3, ..vote }.literal();
+        assert!(parse_vote::<CurrentNetwork>(&reserved).is_err());
+        let enable = ProofSwitchVote { action: Action::Enable.code(), ..vote };
+        assert!(describe(&parse_vote::<CurrentNetwork>(&enable.literal()).unwrap()).starts_with("enable"));
+        assert!(describe(&vote).starts_with("disable"));
+        // A deployment freeze payload is not a proof switch payload.
+        let freeze = "{ aleo_protocol_controls: true, network_id: 0u16, action: 1u8, duration: 28800u32, nonce: 3u64, expires: 1000000u32 }";
+        assert!(parse_vote::<CurrentNetwork>(freeze).is_err());
+    }
+
+    /// `tally` refuses a payload whose `system` is not the name of a proof system as an identifier
+    /// literal. It refuses before it reads the signatures file or queries the node: neither exists here.
+    #[test]
+    fn test_tally_refuses_a_payload_without_a_known_system() {
+        let tally = |payload: &str| {
+            run(&["tally", "--payload", payload, "--signatures", "no-such-file", "--endpoint", "http://127.0.0.1:1"])
+                .map_err(|error| format!("{error:#}"))
+        };
+        // The payload of ARC-53 passes the payload checks: the first failure is the signatures file.
+        let error = tally(ARC_LITERAL).unwrap_err();
+        assert!(error.contains("Failed to read no-such-file"), "{error}");
+
+        let with_system = |system: &str| ARC_LITERAL.replace("'varuna'", system);
+        // An unknown name.
+        let error = tally(&with_system("'groth16'")).unwrap_err();
+        assert!(error.contains("Unknown proof system 'groth16'"), "{error}");
+        assert!(error.contains("(varuna)") && error.contains("double quotes"), "{error}");
+        // A known name that is not an identifier literal: a string, the control key, and a boolean.
+        for system in ["\"varuna\"", "1u8", "true"] {
+            let error = tally(&with_system(system)).unwrap_err();
+            assert!(error.contains("'system' must be an identifier literal"), "{system}: {error}");
+        }
+        // The name without its quotes, as a shell leaves it when the payload is inside single quotes.
+        let error = tally(&with_system("varuna")).unwrap_err();
+        assert!(error.contains("not an Aleo value") && error.contains("double quotes"), "{error}");
+        // No `system` member, and a `system` member in another place.
+        let error = tally(&ARC_LITERAL.replace(" system: 'varuna',", "")).unwrap_err();
+        assert!(error.contains("members must be exactly"), "{error}");
+        let moved = "{ aleo_proof_switch: true, system: 'varuna', network_id: 0u16, action: 1u8, nonce: 0u64, expires: 25000000u32 }";
+        assert!(tally(moved).unwrap_err().contains("members must be exactly"));
+    }
+
+    /// `payload` prints the vote message for the node's network, the nonce of the named system and the
+    /// node's height, and the sign command with the message inside double quotes.
+    #[test]
+    fn test_payload_prints_the_vote_message_for_the_node_state() {
+        let rng = &mut TestRng::default();
+        let (_, _, committee) = sample_committee(3, rng);
+        // No vote has passed on `varuna`: the node holds no nonce, and the payload is for nonce 0.
+        let (url, requested) = stub_node(node_routes(24_971_200, ProofSystem::Varuna, None, None, &committee));
+        let output = run(&["payload", "--system", "varuna", "--action", "disable", "--endpoint", &url]).unwrap();
+        let lines: Vec<_> = output.lines().collect();
+        assert_eq!((lines[0], lines[1]), ("Payload:", format!("  {ARC_LITERAL}").as_str()), "{output}");
+        let sign = format!(
+            "  snarkos account sign --network 0 --private-key-file <validator key file> --message \"{ARC_LITERAL}\""
+        );
+        assert!(lines.contains(&sign.as_str()), "{output}");
+        // The nonce is read under the control key of the system.
+        let requested: Vec<_> = requested.try_iter().collect();
+        assert!(
+            requested
+                .iter()
+                .any(|path| path.ends_with("/mainnet/program/aleo_protocol_controls.aleo/mapping/nonce/1u8")),
+            "{requested:?}"
+        );
+
+        // `varuna` is the default system. Two votes have passed on it: the payload is for nonce 2.
+        let disabled = FreezeWindow { start: 500, end: u32::MAX };
+        let (url, _) = stub_node(node_routes(700, ProofSystem::Varuna, Some(disabled), Some(2), &committee));
+        let output = run(&["payload", "--action", "enable", "--expires-in", "100", "--endpoint", &url]).unwrap();
+        let literal = "{ aleo_proof_switch: true, network_id: 0u16, system: 'varuna', action: 2u8, nonce: 2u64, expires: 800u32 }";
+        assert_eq!(output.lines().nth(1), Some(format!("  {literal}").as_str()), "{output}");
+        assert_eq!(parse_vote::<CurrentNetwork>(literal).unwrap().system, ProofSystem::Varuna);
+    }
+
+    /// `payload` refuses a name that is not a proof system, and lists the names that are.
+    #[test]
+    fn test_payload_refuses_an_unknown_system() {
+        let error = run(&["payload", "--system", "groth16", "--action", "disable"]).unwrap_err().to_string();
+        assert!(error.contains("unknown proof system 'groth16'; the proof systems are: varuna"), "{error}");
+        // The control key is not a name.
+        assert!(run(&["payload", "--system", "1u8", "--action", "disable"]).is_err());
+        assert_eq!(parse_proof_system("varuna").unwrap(), ProofSystem::Varuna);
+        assert_eq!(proof_system_names(), "varuna");
+    }
+
+    /// The help of `tally` and of `submit` shows the payload inside double quotes.
+    #[test]
+    fn test_help_shows_the_payload_in_double_quotes() {
+        use crate::commands::CLI;
+        use clap::CommandFactory;
+        let mut cli = CLI::command();
+        let proof_switch = cli.find_subcommand_mut("developer").unwrap().find_subcommand_mut("proof-switch").unwrap();
+        for name in ["tally", "submit"] {
+            let help = proof_switch.find_subcommand_mut(name).unwrap().render_long_help().to_string();
+            // The help is wrapped, so compare without whitespace.
+            let squeezed: String = help.split_whitespace().collect();
+            let expected: String = format!("\"{ARC_LITERAL}\"").split_whitespace().collect();
+            assert!(squeezed.contains(&expected), "{help}");
+        }
+        let help = proof_switch.find_subcommand_mut("payload").unwrap().render_long_help().to_string();
+        assert!(help.contains("--system <SYSTEM>") && help.contains("[default: varuna]"), "{help}");
+    }
+
+    /// The literal `payload` prints, signed by `snarkos account sign --message`, verifies in `tally`, and in
+    /// the submission as the node verifies it: over the fields of the vote message that the built-in carries.
+    #[test]
+    fn test_account_sign_signature_verifies_in_tally_and_in_the_submission() {
+        use crate::commands::CLI;
+        let rng = &mut TestRng::default();
+        let (keys, addresses, committee) = sample_committee(3, rng);
+        let vote = sample_vote();
+        let literal = vote.literal();
+        let private_key_string = keys[0].to_string();
+        let cli = CLI::try_parse_from([
+            "snarkos",
+            "account",
+            "sign",
+            "--private-key",
+            private_key_string.as_str(),
+            "--message",
+            literal.as_str(),
+        ])
+        .unwrap();
+        let signature = cli.command.parse().unwrap();
+        // The line a validator returns parses, and the payload parses back to the vote.
+        let line = format!("{} {}\n", addresses[0], signature.trim());
+        let mut entries = parse_signature_lines::<CurrentNetwork>(&line).unwrap();
+        let vote = parse_vote::<CurrentNetwork>(&literal).unwrap();
+
+        // The tally counts the signature, with the stake of its member.
+        let result = tally(committee.clone(), vote, entries.clone()).unwrap();
+        assert!(result.problems.is_empty(), "{:?}", result.problems);
+        assert_eq!(result.signed_stake(), committee.get_stake(addresses[0]));
+        assert!(!result.reaches_quorum());
+        // With the other members, who sign the fields of the vote, it reaches the quorum threshold.
+        let fields = vote.to_fields::<CurrentNetwork>().unwrap();
+        for index in [1, 2] {
+            entries
+                .push((addresses[index].into(), ValidatorSignature::Legacy(keys[index].sign(&fields, rng).unwrap())));
+        }
+        let result = tally(committee.clone(), vote, entries.clone()).unwrap();
+        assert!(result.problems.is_empty(), "{:?}", result.problems);
+        result.ensure_quorum().unwrap();
+
+        // `tally` gives the same result from a signatures file and the state of a node, whose nonce
+        // of `varuna` is the nonce of the payload.
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        for (address, signature) in &entries {
+            let ValidatorSignature::Legacy(signature) = signature else { panic!("expected a legacy vote") };
+            writeln!(file, "{address} {signature}").unwrap();
+        }
+        let votes = VoteArgs { signatures: file.path().to_str().unwrap().to_string(), payload: literal.clone() };
+        let (url, requested) = stub_node(node_routes(700, vote.system, None, Some(vote.nonce), &committee));
+        let from_node =
+            tally_from_node::<CurrentNetwork>(&endpoint_uri::<CurrentNetwork>(&url).unwrap(), &votes).unwrap();
+        assert_eq!((from_node.vote, from_node.signed_stake()), (vote.into(), result.signed_stake()));
+        assert_eq!(from_node.report(), result.report());
+        assert!(from_node.report().contains("Vote: disable the proof system `varuna`"), "{}", from_node.report());
+        let requested: Vec<_> = requested.try_iter().collect();
+        for mapping in ["nonce", "freeze"] {
+            assert!(requested.iter().any(|path| path.ends_with(&format!("/mapping/{mapping}/1u8"))), "{requested:?}");
+        }
+        // The same command refuses the payload once another vote on `varuna` has passed.
+        let (url, _) = stub_node(node_routes(700, vote.system, None, Some(vote.nonce + 1), &committee));
+        let error =
+            run(&["tally", "--payload", &literal, "--signatures", &votes.signatures, "--endpoint", &url]).unwrap_err();
+        assert!(error.to_string().contains("the current nonce is 4"), "{error}");
+
+        // The submission carries the vote and the signature, and survives its byte and JSON forms.
+        let payer = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let transaction = sample_submission(&result, &payer, rng);
+        let wire = transaction.to_bytes_le().unwrap();
+        assert_eq!(wire[..2], [1, 3]);
+        assert_eq!(Transaction::<CurrentNetwork>::from_bytes_le(&wire).unwrap(), transaction);
+        assert_eq!(serde_json::from_str::<Transaction<CurrentNetwork>>(&transaction.to_string()).unwrap(), transaction);
+        let signed = transaction.builtin().unwrap();
+        signed.verify().unwrap();
+        assert_eq!(signed.body.header.signer, Address::try_from(&payer).unwrap().into());
+        assert_eq!(signed.body.header.base_fee, signed.body.minimum_base_fee().unwrap());
+        assert_eq!(signed.body.action.function_name(), "protocol_vote");
+        let BuiltinAction::ProtocolVote(protocol_vote) = &signed.body.action;
+        assert_eq!(protocol_vote.vote, vote.into());
+        assert_eq!(protocol_vote.vote.control_key(), ProofSystem::Varuna.control_key());
+        // The entries are listed by stake, largest first.
+        entries.reverse();
+        assert_eq!(protocol_vote.entries, entries);
+        // The node verifies each entry over the fields of the carried vote message.
+        assert_eq!(fields, protocol_vote.vote.to_fields::<CurrentNetwork>().unwrap());
+        assert_eq!(fields, crate::commands::aleo_literal_to_fields::<CurrentNetwork>(&literal).unwrap());
+        assert!(protocol_vote.verify_signatures().unwrap());
+        // The signature does not verify over the other action.
+        let enable = ProofSwitchVote { action: Action::Enable.code(), ..vote };
+        let ValidatorSignature::Legacy(signature) = &entries[0].1 else { panic!("expected a legacy vote") };
+        assert!(!signature.verify(&entries[0].0.legacy().unwrap(), &enable.to_fields::<CurrentNetwork>().unwrap()));
+    }
+
+    #[test]
+    fn test_tally() {
+        let rng = &mut TestRng::default();
+        // Five members with stakes 10, 20, 30, 40, 50 (scaled to the minimum stake): total 150, threshold 101.
+        let (keys, addresses, committee) = sample_committee(5, rng);
+        assert_eq!(committee.quorum_threshold(), 100 * UNIT + 1);
+        let vote = sample_vote();
+        let fields = vote.to_fields::<CurrentNetwork>().unwrap();
+        let sign = |index: usize, rng: &mut TestRng| (addresses[index], keys[index].sign(&fields, rng).unwrap());
+
+        // Members 1, 2 and 3 hold 90: below the threshold. A duplicate, a signature by the wrong key, a
+        // signature over another payload and a non-member are reported and do not count.
+        let outsider = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let outsider_address = Address::try_from(&outsider).unwrap();
+        let other_fields = ProofSwitchVote { nonce: 4, ..vote }.to_fields::<CurrentNetwork>().unwrap();
+        let entries = vec![
+            sign(1, rng),
+            sign(2, rng),
+            sign(3, rng),
+            sign(1, rng),
+            (addresses[4], keys[0].sign(&fields, rng).unwrap()),
+            (addresses[0], keys[0].sign(&other_fields, rng).unwrap()),
+            (outsider_address, outsider.sign(&fields, rng).unwrap()),
+        ];
+        let result = tally(
+            committee.clone(),
+            vote,
+            entries.into_iter().map(|(a, s)| (a.into(), ValidatorSignature::Legacy(s))).collect(),
+        )
+        .unwrap();
+        assert_eq!(result.signed_stake(), 90 * UNIT);
+        assert_eq!(result.problems, vec![
+            format!("{}: duplicate", addresses[1]),
+            format!("{}: the signature does not match the payload", addresses[4]),
+            format!("{}: the signature does not match the payload", addresses[0]),
+            format!("{outsider_address}: not in the committee"),
+        ]);
+        assert!(!result.reaches_quorum());
+        let report = result.report();
+        assert!(report.contains("below the quorum threshold"), "{report}");
+        assert!(report.contains(&format!(
+            "Signed stake: {} of {} (threshold {})",
+            90 * UNIT,
+            150 * UNIT,
+            100 * UNIT + 1
+        )));
+        // Submit refuses to send it, and says why.
+        let error = result.ensure_quorum().unwrap_err().to_string();
+        assert!(error.contains("nothing was submitted") && error.contains("ignored:"), "{error}");
+
+        // Members 1, 2, 3 and 4 hold 140: the threshold is reached. The submission lists them once each,
+        // largest stake first, without the signatures that do not count.
+        let mut entries: Vec<_> = (1..5).map(|index| sign(index, rng)).collect();
+        entries.push((outsider_address, outsider.sign(&fields, rng).unwrap()));
+        entries.push(sign(2, rng));
+        let result = tally(
+            committee.clone(),
+            vote,
+            entries.into_iter().map(|(a, s)| (a.into(), ValidatorSignature::Legacy(s))).collect(),
+        )
+        .unwrap();
+        assert_eq!(result.signed_stake(), 140 * UNIT);
+        assert!(result.reaches_quorum());
+        result.ensure_quorum().unwrap();
+        let BuiltinAction::ProtocolVote(protocol_vote) = result.action().unwrap();
+        let listed: Vec<_> = protocol_vote.entries.iter().map(|(address, _)| address.legacy().unwrap()).collect();
+        assert_eq!(listed, vec![addresses[4], addresses[3], addresses[2], addresses[1]]);
+        // The node's rule passes on the submitted list: members, once each, at the threshold, valid signatures.
+        let stake: u64 = listed.iter().map(|address| committee.get_stake(*address)).sum();
+        assert!(listed.iter().all(|address| committee.is_committee_member(*address)));
+        assert!(stake >= committee.quorum_threshold());
+        assert!(protocol_vote.verify_signatures().unwrap());
+
+        // One microcredit below the threshold is not enough: members 0, 3 and 4 hold 100 units.
+        let entries = [0, 3, 4].map(|index| sign(index, rng)).to_vec();
+        let result = tally(
+            committee,
+            vote,
+            entries.into_iter().map(|(a, s)| (a.into(), ValidatorSignature::Legacy(s))).collect(),
+        )
+        .unwrap();
+        assert_eq!(result.signed_stake() + 1, result.committee.quorum_threshold());
+        assert!(result.ensure_quorum().is_err());
+    }
+
+    /// The vote must be for the current nonce, must not expire by the next block, and must change the
+    /// state, as the node requires.
+    #[test]
+    fn test_ensure_vote_is_current() {
+        let disable = sample_vote();
+        let enable = ProofSwitchVote { action: Action::Enable.code(), ..disable };
+        let enabled = FreezeWindow { start: 0, end: 0 };
+        let disabled = FreezeWindow { start: 500, end: u32::MAX };
+        let check = |vote, nonce, window, next_height| {
+            ensure_vote_is_current(vote, nonce, window, next_height).map_err(|error| error.to_string())
+        };
+
+        assert!(check(&disable, 3, enabled, 600).is_ok());
+        assert!(check(&enable, 3, disabled, 600).is_ok());
+        // A stale or a future nonce.
+        assert!(check(&disable, 4, enabled, 600).unwrap_err().contains("nonce"));
+        assert!(check(&disable, 2, enabled, 600).unwrap_err().contains("nonce"));
+        // The last block that counts the vote is `expires - 1`.
+        assert!(check(&disable, 3, enabled, disable.expires - 1).is_ok());
+        assert!(check(&disable, 3, enabled, disable.expires).unwrap_err().contains("expired"));
+        // A vote that does not change the state. A disable that has passed counts before its first block.
+        assert!(check(&disable, 3, disabled, 600).unwrap_err().contains("already disabled"));
+        assert!(check(&disable, 3, disabled, 499).unwrap_err().contains("already disabled"));
+        assert!(check(&enable, 3, enabled, 600).unwrap_err().contains("not disabled"));
+    }
+
+    /// Before the first eligible block, submit asks the node for its height only.
+    #[test]
+    fn test_submit_refuses_before_the_switch_version() {
+        assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, snarkvm::prelude::ConsensusVersion::V25);
+        let first = CurrentNetwork::CONSENSUS_HEIGHT(PROOF_SWITCH_CONSENSUS_VERSION).unwrap();
+        let height = first - 2;
+        if first != u32::MAX {
+            assert!(ensure_votes_accepted::<CurrentNetwork>(first - 1).is_ok());
+        }
+        let error = ensure_votes_accepted::<CurrentNetwork>(height).unwrap_err().to_string();
+        assert!(error.contains("accepts votes on the proof switch from V25"), "{error}");
+
+        let (_, _, committee) = sample_committee(3, &mut TestRng::default());
+        let (url, requested) = stub_node(node_routes(height, ProofSystem::Varuna, None, Some(0), &committee));
+        let args = ["submit", "--signatures", "votes.txt", "--payload", ARC_LITERAL, "--dev-key", "0", "--dry-run"];
+        let error = run(&[&args[..], &["--endpoint", &url]].concat()).unwrap_err();
+        assert!(format!("{error:#}").contains("accepts votes on the proof switch from V25"), "{error:#}");
+        let requested: Vec<_> = requested.try_iter().collect();
+        assert!(requested.len() == 1 && requested[0].ends_with("block/height/latest"), "{requested:?}");
+    }
+
+    #[test]
+    fn test_status_report() {
+        let rng = &mut TestRng::default();
+        let (_, addresses, committee) = sample_committee(3, rng);
+        let disabled = [(ProofSystem::Varuna, FreezeWindow { start: 500, end: u32::MAX }, 1)];
+        let report = status_report::<CurrentNetwork>(700, &disabled, &committee);
+        assert!(report.contains("Proof system `varuna`:"), "{report}");
+        assert!(
+            report.contains("aleo_protocol_controls.aleo/freeze[1u8]: { start: 500u32, end: 4294967295u32 }"),
+            "{report}"
+        );
+        assert!(
+            report.contains(
+                "Disabled since block 500, until an enable vote passes: deployments, executions and fee transactions are refused"
+            ),
+            "{report}"
+        );
+        assert!(report.contains("Vote nonce (nonce[1u8]): 1"), "{report}");
+        assert!(report.contains(&format!("a vote needs signatures holding {}", committee.quorum_threshold())));
+        assert!(addresses.iter().all(|address| report.contains(&address.to_string())), "{report}");
+        // A disable that has passed, before its first block.
+        let report = status_report::<CurrentNetwork>(498, &disabled, &committee);
+        assert!(report.contains("A disable has passed: `varuna` is disabled from block 500"), "{report}");
+        let enabled = [(ProofSystem::Varuna, FreezeWindow::default(), 2)];
+        let first = CurrentNetwork::CONSENSUS_HEIGHT(PROOF_SWITCH_CONSENSUS_VERSION).unwrap();
+        if first != u32::MAX {
+            let active = status_report::<CurrentNetwork>(first - 1, &enabled, &committee);
+            assert!(!active.contains("not active yet"), "{active}");
+        }
+        let report = status_report::<CurrentNetwork>(first - 2, &enabled, &committee);
+        assert!(report.contains("  Enabled\n  Vote nonce (nonce[1u8]): 2"), "{report}");
+        assert!(report.contains("not active yet"), "{report}");
+    }
+
+    /// `status` reads the switch window and the nonce of every proof system from the node, under the
+    /// control key of each system, and lists each system by name.
+    #[test]
+    fn test_status_lists_every_proof_system() {
+        let rng = &mut TestRng::default();
+        let (_, _, committee) = sample_committee(3, rng);
+        let disabled = FreezeWindow { start: 500, end: u32::MAX };
+        let (url, requested) = stub_node(node_routes(700, ProofSystem::Varuna, Some(disabled), Some(1), &committee));
+        let report = run(&["status", "--endpoint", &url]).unwrap();
+        assert!(report.starts_with("Latest height: 700\n"), "{report}");
+        let listed: Vec<_> = report.lines().filter(|line| line.starts_with("Proof system ")).collect();
+        let expected: Vec<_> = ProofSystem::ALL.iter().map(|system| format!("Proof system `{system}`:")).collect();
+        assert_eq!(listed, expected, "{report}");
+        assert_eq!(listed, ["Proof system `varuna`:"]);
+        assert!(report.contains("freeze[1u8]: { start: 500u32, end: 4294967295u32 }"), "{report}");
+        assert!(report.contains("Disabled since block 500"), "{report}");
+        assert!(report.contains("Vote nonce (nonce[1u8]): 1"), "{report}");
+        let requested: Vec<_> = requested.try_iter().collect();
+        for system in ProofSystem::ALL {
+            for mapping in [FREEZE_MAPPING, NONCE_MAPPING] {
+                let route = format!("/mapping/{mapping}/{}u8", system.control_key());
+                assert!(requested.iter().any(|path| path.ends_with(&route)), "{route}: {requested:?}");
+            }
+        }
+
+        // A node on which no vote has passed holds neither value: `varuna` is enabled, at nonce 0.
+        let (url, _) = stub_node(node_routes(700, ProofSystem::Varuna, None, None, &committee));
+        let report = run(&["status", "--endpoint", &url]).unwrap();
+        assert!(
+            report.contains("freeze[1u8]: { start: 0u32, end: 0u32 }\n  Enabled\n  Vote nonce (nonce[1u8]): 0"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn test_parse_commands() {
+        use crate::commands::{CLI, Command, DeveloperCommand};
+        let parse = |args: &[&str]| CLI::try_parse_from([&["snarkos", "developer", "proof-switch"], args].concat());
+        let command = |args: &[&str]| {
+            let Command::Developer(developer) = parse(args).unwrap().command else {
+                panic!("expected a developer command")
+            };
+            let DeveloperCommand::ProofSwitch(proof_switch) = developer.command else {
+                panic!("expected proof-switch")
+            };
+            proof_switch.command
+        };
+        let ProofSwitchCommand::Payload { system, action, expires_in, .. } =
+            command(&["payload", "--action", "disable", "--endpoint", "http://localhost:3030"])
+        else {
+            panic!("expected payload")
+        };
+        assert_eq!((system, action, expires_in), (ProofSystem::Varuna, Action::Disable, 28_800));
+        assert!(parse(&["payload", "--system", "varuna", "--action", "disable"]).is_ok());
+        assert!(parse(&["payload", "--system", "groth16", "--action", "disable"]).is_err());
+        assert!(parse(&["payload", "--action", "enable", "--expires-in", "200"]).is_ok());
+        assert!(parse(&["payload", "--action", "freeze"]).is_err());
+        assert!(parse(&["payload"]).is_err());
+        assert!(parse(&["tally", "--signatures", "votes.txt", "--payload", "{}"]).is_ok());
+        // Submit needs a key and a mode.
+        assert!(parse(&["submit", "--signatures", "votes.txt", "--payload", "{}", "--dry-run"]).is_err());
+        assert!(
+            parse(&["submit", "--signatures", "votes.txt", "--payload", "{}", "--private-key-file", "key"]).is_err()
+        );
+        let ProofSwitchCommand::Submit { options, .. } = command(&[
             "submit",
-            "--endpoint",
-            "http://127.0.0.1:3030",
-            "--payload",
-            &literal,
             "--signatures",
             "votes.txt",
-            "--scheme",
-            "p521",
+            "--payload",
+            "{}",
             "--private-key-file",
-            "payer.key",
-            "--transaction-expires-in",
-            "10",
+            "key",
+            "--endpoint",
+            "http://localhost:3030",
             "--broadcast",
             "--wait",
-        ];
-        let command = ProofSwitch::try_parse_from(args)?;
-        let Action::Submit { votes, payer, transaction_expires_in } = command.command else { bail!("Expected submit") };
-        assert_eq!(votes.payload, literal);
-        assert_eq!(transaction_expires_in, Some(10));
-        assert_eq!(payer.expires_at, None);
-        assert!(ProofSwitch::try_parse_from(args.into_iter().chain(["--expires-at", "81"])).is_err());
-        assert!(ProofSwitch::try_parse_from(args.into_iter().chain(["--dry-run"])).is_err());
-        Ok(())
+        ]) else {
+            panic!("expected submit")
+        };
+        assert_eq!(options.private_key_file.as_deref(), Some("key"));
+        assert!(options.wait);
+        assert_eq!(options.expires_in, 300);
+        // The expiry of the submission is `--transaction-expires-in`, not `--expires-in`.
+        let submit =
+            ["submit", "--signatures", "votes.txt", "--payload", "{}", "--private-key-file", "key", "--dry-run"];
+        let ProofSwitchCommand::Submit { options, .. } =
+            command(&[&submit[..], &["--transaction-expires-in", "7"]].concat())
+        else {
+            panic!("expected submit")
+        };
+        assert_eq!(options.expires_in, 7);
+        assert!(parse(&[&submit[..], &["--expires-in", "7"]].concat()).is_err());
+        assert!(parse(&["status"]).is_ok());
+    }
+
+    /// A payload that expires too soon is refused before the node is queried.
+    #[test]
+    fn test_payload_refuses_a_short_expiry() {
+        let error =
+            payload::<CurrentNetwork>("http://127.0.0.1:1", ProofSystem::Varuna, Action::Disable, MIN_EXPIRES_IN - 1)
+                .unwrap_err();
+        assert!(error.to_string().contains("--expires-in"), "{error}");
+    }
+
+    /// The key that signs the submission comes from `--dev-key` or from the key options.
+    #[test]
+    fn test_submit_options_private_key() {
+        use crate::commands::{CLI, Command, DeveloperCommand};
+        let key = PrivateKey::<CurrentNetwork>::new(&mut TestRng::default()).unwrap();
+        let key_string = key.to_string();
+        let options = |key_args: &[&str]| {
+            let args = [
+                &["snarkos", "developer", "proof-switch", "submit", "--signatures", "v", "--payload", "{}"],
+                key_args,
+                &["--dry-run"],
+            ]
+            .concat();
+            let Command::Developer(developer) = CLI::try_parse_from(args).unwrap().command else { panic!() };
+            let DeveloperCommand::ProofSwitch(proof_switch) = developer.command else { panic!() };
+            let ProofSwitchCommand::Submit { options, .. } = proof_switch.command else { panic!() };
+            options
+        };
+        assert_eq!(options(&["--private-key", key_string.as_str()]).private_key::<CurrentNetwork>().unwrap(), key);
+        assert_eq!(
+            options(&["--dev-key", "0"]).private_key::<CurrentNetwork>().unwrap(),
+            get_development_key::<CurrentNetwork>(0).unwrap()
+        );
     }
 
     #[test]
     fn mixed_signatures_count_once_and_bind_payload() -> Result<()> {
-        let vote = sample();
+        use snarkvm::ledger::block::{FreezeVote, ProtocolVoteMessage};
+        type N = CurrentNetwork;
+        let vote = sample_vote();
         let legacy = PrivateKey::<N>::new(&mut rand::rng())?;
         let freeze = FreezeVote { network_id: N::ID, action: 1, duration: 80, nonce: 0, expires: 123 };
         let mut freezes = Vec::new();
@@ -417,7 +960,7 @@ mod tests {
                 &file.path().to_string_lossy(),
             ])?;
             let row = cmd.parse::<N>()?;
-            let (identity, _) = parse_entry::<N>(&row)?;
+            let (identity, _) = parse_signature_lines::<N>(&row)?.remove(0);
             if rows.len() < 4 {
                 members.insert(identity, (unit, true, 0));
             }
@@ -435,23 +978,28 @@ mod tests {
             freezes.push(freeze_cmd.parse::<N>()?);
         }
         let committee = Committee::<N>::new_typed(1, members)?;
-        assert!(parse_entry::<N>(&format!("{} extra", rows[0])).is_err());
+        assert!(parse_signature_lines::<N>(&format!("{} extra", rows[0])).is_err());
         let text = format!("{}\n{}\n{}\n{}", rows[0], rows[0], rows[1], rows[4]);
+        fn tally(committee: &Committee<N>, vote: impl Into<ProtocolVoteMessage>, lines: &str) -> Result<Tally<N>> {
+            Tally::new(committee.clone(), vote, String::new(), SubmissionForm::Builtin, parse_signature_lines(lines)?)
+        }
         let partial = tally(&committee, vote, &text)?;
         assert_eq!(partial.problems.len(), 2);
-        assert_eq!(partial.stake, 2 * unit);
-        assert!(!partial.quorum());
+        assert_eq!(partial.signed_stake(), 2 * unit);
+        assert!(!partial.reaches_quorum());
         let valid = tally(&committee, vote, &rows[..3].join("\n"))?;
-        assert!(valid.quorum());
-        assert!(valid.payload.verify_signatures()?);
-        assert_eq!(valid.stake, 3 * unit);
+        assert!(valid.reaches_quorum());
+        let BuiltinAction::ProtocolVote(payload) = valid.action()?;
+        assert!(payload.verify_signatures()?);
+        assert_eq!(valid.signed_stake(), 3 * unit);
         let signed = freezes[..3].join("\n");
         let frozen = tally(&committee, freeze, &signed)?;
-        assert!(frozen.quorum() && frozen.payload.verify_signatures()?);
-        assert_eq!(tally(&committee, vote, &signed)?.stake, 0);
-        assert_eq!(tally(&committee, FreezeVote { duration: 81, ..freeze }, &signed)?.stake, 0);
+        let BuiltinAction::ProtocolVote(payload) = frozen.action()?;
+        assert!(frozen.reaches_quorum() && payload.verify_signatures()?);
+        assert_eq!(tally(&committee, vote, &signed)?.signed_stake(), 0);
+        assert_eq!(tally(&committee, FreezeVote { duration: 81, ..freeze }, &signed)?.signed_stake(), 0);
         let replay = tally(&committee, ProofSwitchVote { nonce: 4, ..vote }, &rows[..3].join("\n"))?;
-        assert_eq!(replay.stake, 0);
+        assert_eq!(replay.signed_stake(), 0);
         assert_eq!(replay.problems.len(), 3);
         Ok(())
     }

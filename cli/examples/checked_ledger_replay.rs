@@ -521,8 +521,8 @@ fn verify_calls(ledger: &ReplayLedger, block: &Block<N>, scenario: &Scenario) ->
         if let Some(staker) = staker {
             ensure!(
                 matches!(confirmed.transaction(), Transaction::ProoflessExecution(_, signed)
-                    if signed.body.action == IntentAction::claim_unbond_public(BuiltinAddress::Transparent(staker))
-                        && matches!(signed.body.signer, BuiltinAddress::Transparent(payer) if payer != staker)),
+                    if IntentAction::Call(signed.body.call.clone()) == IntentAction::claim_unbond_public(BuiltinAddress::Transparent(staker))
+                        && matches!(signed.body.header.signer, BuiltinAddress::Transparent(payer) if payer != staker)),
                 "Receipt '{name}' differs from the expected third-party native claim"
             );
         }

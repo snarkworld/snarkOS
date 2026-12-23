@@ -20,8 +20,8 @@ use snarkvm::{
     ledger::{
         Block,
         Transaction,
-        block::{Fee, IntentAction, Transition},
-        test_helpers::{self, sample_signed_intent},
+        block::{BuiltinAction, Fee, Transition},
+        test_helpers::{self, sample_builtin_transaction_of},
     },
     prelude::{Address, Field, FromBytes, Network, PrivateKey, TestRng, ToBytes, Uniform},
     synthesizer::process::aleo_protocol_controls::{ProofSwitchVote, ProofSystem, ProtocolVote},
@@ -99,12 +99,8 @@ pub(crate) fn sample_vote_transaction(rng: &mut TestRng, nonce: u64) -> Transact
         expires: 1_000_000,
     };
     let signature = key.sign(&message.to_fields::<CurrentNetwork>().unwrap(), rng).unwrap();
-    let vote = ProtocolVote::new(message, vec![(
-        snarkvm::console::account::ValidatorIdentity::Legacy(signer),
-        snarkvm::console::account::ValidatorSignature::Legacy(signature),
-    )])
-    .unwrap();
+    let vote = ProtocolVote::new_legacy(message, vec![(signer, signature)]).unwrap();
     let genesis = Field::<CurrentNetwork>::rand(rng).into();
     let state_root = Field::<CurrentNetwork>::rand(rng).into();
-    sample_signed_intent(genesis, state_root, IntentAction::ProtocolVote(Box::new(vote)), rng)
+    sample_builtin_transaction_of(genesis, state_root, BuiltinAction::ProtocolVote(Box::new(vote)), rng)
 }

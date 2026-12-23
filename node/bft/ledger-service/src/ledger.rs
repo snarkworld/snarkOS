@@ -32,6 +32,7 @@ use crate::{
 use snarkos_utilities::{DevHotswapConfig, NodeDataDir};
 use snarkos_utilities::{
     Stoppable,
+    cfg_into_iter,
     locks::parking_lot::{Mutex, MutexGuard, RwLock},
 };
 
@@ -57,7 +58,6 @@ use snarkvm::{
         Network,
         Result,
         bail,
-        cfg_into_iter,
         consensus_config_value_by_version,
         transaction_compute_spend_in_microcredits,
     },
@@ -88,12 +88,13 @@ impl<N: Network> PendingFee<N> {
     fn from_transaction(transaction: &Transaction<N>, round: u64) -> Result<Option<Self>> {
         use snarkvm::ledger::block::BuiltinAddress;
         let (payer, expires) = match transaction {
-            Transaction::Builtin(_, signed) | Transaction::ProoflessExecution(_, signed) => {
-                let payer = match signed.body.signer {
+            Transaction::Builtin(..) | Transaction::ProoflessExecution(..) => {
+                let header = transaction.intent_header().ok_or_else(|| anyhow!("Missing signed header"))?;
+                let payer = match header.signer {
                     BuiltinAddress::Legacy(a) => ValidatorIdentity::Legacy(a),
                     BuiltinAddress::Transparent(a) => ValidatorIdentity::Transparent(a),
                 };
-                (payer, signed.body.expires_at)
+                (payer, header.expires_at)
             }
             Transaction::Deploy(_, _, _, _, fee) | Transaction::Execute(_, _, _, Some(fee)) if fee.is_fee_public() => {
                 (ValidatorIdentity::Legacy(fee.payer().ok_or_else(|| anyhow!("Missing public payer"))?), u32::MAX)
@@ -205,6 +206,11 @@ pub struct CoreLedgerService<N: Network, C: ConsensusStorage<N>> {
     ledger: Ledger<N, C>,
     latest_leader: Arc<RwLock<Option<(u64, ValidatorIdentity<N>)>>>,
     stoppable: Arc<dyn Stoppable>,
+    /// Serializes the updates of the ledger. A [`LedgerUpdate`] holds it.
+    ///
+    /// Hazard: it stays held across the check and the advance of a block, which use `rayon` inside
+    /// snarkVM. That is safe only while no `rayon` task takes this lock. The lock check of
+    /// `snarkos_utilities::locks` does not see the `rayon` work of snarkVM.
     update_lock: Arc<Mutex<()>>,
     pending_fees: Mutex<PendingFees<N>>,
     /// The admission policy, read at most once per block.

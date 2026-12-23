@@ -17,7 +17,6 @@ use crate::{
     AuthorityRetention,
     BootstrapClient,
     Client,
-    Prover,
     Validator,
     network::{NodeType, Peer, PeerPoolHandling},
     rest::RestVerificationLimits,
@@ -38,10 +37,7 @@ use snarkvm::prelude::{
     ProgramID,
     ViewKey,
     block::Block,
-    store::{
-        StorageMode,
-        helpers::{memory::ConsensusMemory, rocksdb::ConsensusDB},
-    },
+    store::{StorageMode, helpers::rocksdb::ConsensusDB},
 };
 
 use anyhow::Result;
@@ -59,8 +55,6 @@ const ROCKSDB_METRICS_INTERVAL: Duration = Duration::from_secs(15);
 pub enum Node<N: Network> {
     /// A validator is a full node, capable of validating blocks.
     Validator(Arc<Validator<N, ConsensusDB<N>>>),
-    /// A prover is a light node, capable of producing proofs for consensus.
-    Prover(Arc<Prover<N, ConsensusMemory<N>>>),
     /// A client node is a full node, capable of querying with the network.
     Client(Arc<Client<N, ConsensusDB<N>>>),
     /// A bootstrap client node is a light node dedicated to serving lists of peers.
@@ -137,32 +131,6 @@ impl<N: Network> Node<N> {
         }
 
         Ok(node)
-    }
-
-    /// Initializes a new prover node.
-    pub async fn new_prover(
-        node_ip: SocketAddr,
-        account: Account<N>,
-        trusted_peers: &[SocketAddr],
-        genesis: Block<N>,
-        node_data_dir: NodeDataDir,
-        trusted_peers_only: bool,
-        dev: Option<u16>,
-        signal_handler: Arc<SignalHandler>,
-    ) -> Result<Self> {
-        Ok(Self::Prover(Arc::new(
-            Prover::new(
-                node_ip,
-                account,
-                trusted_peers,
-                genesis,
-                node_data_dir,
-                trusted_peers_only,
-                dev,
-                signal_handler,
-            )
-            .await?,
-        )))
     }
 
     /// Initializes a new client node.
@@ -247,7 +215,6 @@ impl<N: Network> Node<N> {
     pub fn node_type(&self) -> NodeType {
         match self {
             Self::Validator(validator) => validator.node_type(),
-            Self::Prover(prover) => prover.node_type(),
             Self::Client(client) => client.node_type(),
             Self::BootstrapClient(_) => NodeType::BootstrapClient,
         }
@@ -257,7 +224,6 @@ impl<N: Network> Node<N> {
     pub fn private_key(&self) -> &PrivateKey<N> {
         match self {
             Self::Validator(node) => node.private_key(),
-            Self::Prover(node) => node.private_key(),
             Self::Client(node) => node.private_key(),
             Self::BootstrapClient(node) => node.private_key(),
         }
@@ -267,7 +233,6 @@ impl<N: Network> Node<N> {
     pub fn view_key(&self) -> &ViewKey<N> {
         match self {
             Self::Validator(node) => node.view_key(),
-            Self::Prover(node) => node.view_key(),
             Self::Client(node) => node.view_key(),
             Self::BootstrapClient(node) => node.view_key(),
         }
@@ -277,7 +242,6 @@ impl<N: Network> Node<N> {
     pub fn address(&self) -> Address<N> {
         match self {
             Self::Validator(node) => node.address(),
-            Self::Prover(node) => node.address(),
             Self::Client(node) => node.address(),
             Self::BootstrapClient(node) => node.address(),
         }
@@ -287,7 +251,6 @@ impl<N: Network> Node<N> {
     pub fn is_dev(&self) -> bool {
         match self {
             Self::Validator(node) => node.is_dev(),
-            Self::Prover(node) => node.is_dev(),
             Self::Client(node) => node.is_dev(),
             Self::BootstrapClient(node) => node.is_dev(),
         }
@@ -297,7 +260,6 @@ impl<N: Network> Node<N> {
     pub fn peer_pool(&self) -> &RwLock<HashMap<SocketAddr, Peer<N>>> {
         match self {
             Self::Validator(validator) => validator.router().peer_pool(),
-            Self::Prover(prover) => prover.router().peer_pool(),
             Self::Client(client) => client.router().peer_pool(),
             Self::BootstrapClient(client) => client.peer_pool(),
         }
@@ -308,7 +270,6 @@ impl<N: Network> Node<N> {
     pub fn add_trusted_peer(&self, listener_addr: SocketAddr) {
         match self {
             Self::Validator(validator) => validator.router().add_trusted_peer(listener_addr),
-            Self::Prover(prover) => prover.router().add_trusted_peer(listener_addr),
             Self::Client(client) => client.router().add_trusted_peer(listener_addr),
             Self::BootstrapClient(_) => {}
         }
@@ -327,7 +288,6 @@ impl<N: Network> Node<N> {
     pub fn spawn<T: Future<Output = ()> + Send + 'static>(&self, future: T) {
         match self {
             Self::Validator(validator) => validator.spawn(future),
-            Self::Prover(prover) => prover.router().spawn(future),
             Self::Client(client) => client.spawn(future),
             Self::BootstrapClient(_) => {
                 tokio::spawn(future);
@@ -339,7 +299,6 @@ impl<N: Network> Node<N> {
     pub fn ledger(&self) -> Option<&Ledger<N, ConsensusDB<N>>> {
         match self {
             Self::Validator(node) => Some(node.ledger()),
-            Self::Prover(_) => None,
             Self::Client(node) => Some(node.ledger()),
             Self::BootstrapClient(_) => None,
         }
@@ -349,7 +308,6 @@ impl<N: Network> Node<N> {
     pub fn is_block_synced(&self) -> bool {
         match self {
             Self::Validator(node) => node.is_block_synced(),
-            Self::Prover(node) => node.is_block_synced(),
             Self::Client(node) => node.is_block_synced(),
             Self::BootstrapClient(_) => true,
         }
@@ -360,7 +318,6 @@ impl<N: Network> Node<N> {
     pub fn num_blocks_behind(&self) -> Option<u32> {
         match self {
             Self::Validator(node) => node.num_blocks_behind(),
-            Self::Prover(node) => node.num_blocks_behind(),
             Self::Client(node) => node.num_blocks_behind(),
             Self::BootstrapClient(_) => Some(0),
         }
@@ -371,7 +328,6 @@ impl<N: Network> Node<N> {
     pub fn get_sync_speed(&self) -> f64 {
         match self {
             Self::Validator(node) => node.get_sync_speed(),
-            Self::Prover(node) => node.get_sync_speed(),
             Self::Client(node) => node.get_sync_speed(),
             Self::BootstrapClient(_) => 0.0,
         }
@@ -381,7 +337,6 @@ impl<N: Network> Node<N> {
     pub async fn shut_down(&self) {
         match self {
             Self::Validator(node) => node.shut_down().await,
-            Self::Prover(node) => node.shut_down().await,
             Self::Client(node) => node.shut_down().await,
             Self::BootstrapClient(node) => node.shut_down().await,
         }
@@ -391,7 +346,6 @@ impl<N: Network> Node<N> {
     pub async fn wait_for_signals(&self, signal_handler: &SignalHandler) {
         match self {
             Self::Validator(node) => node.wait_for_signals(signal_handler).await,
-            Self::Prover(node) => node.wait_for_signals(signal_handler).await,
             Self::Client(node) => node.wait_for_signals(signal_handler).await,
             Self::BootstrapClient(node) => node.wait_for_signals(signal_handler).await,
         }

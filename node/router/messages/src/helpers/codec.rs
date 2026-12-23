@@ -290,7 +290,7 @@ mod tests {
             bail!("Expected a built-in transaction");
         };
         signed.verify()?;
-        let IntentAction::ProtocolVote(vote) = &signed.body.action else { bail!("Expected a protocol vote") };
+        let snarkvm::ledger::block::BuiltinAction::ProtocolVote(vote) = &signed.body.action;
         assert!(vote.verify_signatures()?);
         eprintln!(
             "64 ML-DSA-65 entries, {} transaction bytes, {router_size} router bytes, {bft_size} BFT bytes",

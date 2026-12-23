@@ -17,9 +17,9 @@ use crate::{
     AdmissionClass,
     AdmissionPolicy,
     BeginLedgerUpdateError,
-    ControlVoteState,
     LedgerService,
     LedgerUpdateService,
+    VoteState,
     fmt_id,
 };
 use snarkvm::{
@@ -35,7 +35,12 @@ use snarkvm::{
         puzzle::{Solution, SolutionID},
     },
     prelude::{ConsensusVersion, Field, Network, Result, Zero, bail, consensus_config_value},
-    synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProtocolVote, ProtocolVoteMessage},
+    synthesizer::process::aleo_protocol_controls::{
+        DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION,
+        FreezeWindow,
+        ProtocolVote,
+        ProtocolVoteMessage,
+    },
 };
 
 use indexmap::IndexMap;
@@ -93,6 +98,7 @@ impl TallyGate {
 pub struct MockLedgerService<N: Network> {
     committee: Committee<N>,
     height_to_round_and_hash: Mutex<BTreeMap<u32, (u64, N::BlockHash)>>,
+    unreadable_certificate_ids: HashSet<Field<N>>,
     /// The transmission IDs the ledger knows without being able to produce a transmission for them,
     /// as is the case for the ones it recorded as aborted.
     known_transmission_ids: HashSet<TransmissionID<N>>,
@@ -122,7 +128,7 @@ pub struct MockLedgerService<N: Network> {
     panicking_votes: Mutex<HashSet<ProtocolVoteMessage>>,
     /// The consensus version of the next block. As the VM does, the checks refuse a proof-less execution
     /// before the consensus version of the function that it calls, and a built-in transaction before the
-    /// consensus version of its action. No vote passes before `PROOF_SWITCH_CONSENSUS_VERSION`.
+    /// consensus version of its action. No vote passes before the consensus version of its message.
     consensus_version: Mutex<ConsensusVersion>,
     /// The thread that each call of `check_protocol_vote` ran on, in order.
     vote_tally_threads: Mutex<Vec<ThreadId>>,
@@ -130,8 +136,17 @@ pub struct MockLedgerService<N: Network> {
     tally_gate: Mutex<Option<Arc<TallyGate>>>,
     /// The committed nonce of the proof switch of `varuna`.
     proof_switch_nonce: Mutex<u64>,
+    /// The committed nonce of the deployment freeze.
+    deployment_freeze_nonce: Mutex<u64>,
     /// The number of calls of `current_committee`.
     num_committee_reads: AtomicUsize,
+    /// Whether the ledger reports the solution cutoff as reached, regardless of its height.
+    is_solution_cutoff_reached: bool,
+    /// The call of `is_puzzle_retired`, counting from 0, from which the ledger reports the prover puzzle
+    /// as retired, regardless of its height, or `None` if it never does.
+    puzzle_retired_from_check: Option<usize>,
+    /// The number of calls of `is_puzzle_retired`.
+    num_puzzle_retired_checks: AtomicUsize,
 }
 
 impl<N: Network> MockLedgerService<N> {
@@ -140,6 +155,7 @@ impl<N: Network> MockLedgerService<N> {
         Self {
             committee,
             height_to_round_and_hash: Default::default(),
+            unreadable_certificate_ids: Default::default(),
             known_transmission_ids: Default::default(),
             unreadable_transmission_ids: Default::default(),
             valid_block_hashes: Default::default(),
@@ -156,7 +172,11 @@ impl<N: Network> MockLedgerService<N> {
             vote_tally_threads: Default::default(),
             tally_gate: Default::default(),
             proof_switch_nonce: Default::default(),
+            deployment_freeze_nonce: Default::default(),
             num_committee_reads: Default::default(),
+            is_solution_cutoff_reached: false,
+            puzzle_retired_from_check: None,
+            num_puzzle_retired_checks: Default::default(),
         }
     }
 
@@ -178,6 +198,28 @@ impl<N: Network> MockLedgerService<N> {
         Self { known_transmission_ids, ..Self::new(committee) }
     }
 
+    /// Makes the mock report the solution cutoff as reached and the prover puzzle as not yet
+    /// retired, as a ledger in the last blocks before the V25 height does.
+    pub fn with_solution_cutoff_reached(mut self) -> Self {
+        self.is_solution_cutoff_reached = true;
+        self
+    }
+
+    /// Makes the mock report the prover puzzle as retired, and with it the solution cutoff as
+    /// reached, without a ledger at the V25 height.
+    pub fn with_retired_puzzle(self) -> Self {
+        self.with_puzzle_retired_from_check(0)
+    }
+
+    /// Makes the mock report the solution cutoff as reached, and the prover puzzle as retired from the
+    /// given call of `is_puzzle_retired` on, counting from 0, as a ledger that reaches the V25 height
+    /// between the calls does.
+    pub fn with_puzzle_retired_from_check(mut self, check: usize) -> Self {
+        self.is_solution_cutoff_reached = true;
+        self.puzzle_retired_from_check = Some(check);
+        self
+    }
+
     /// Makes `check_next_block` accept the blocks with the given hashes.
     pub fn with_valid_block_hashes(mut self, hashes: impl IntoIterator<Item = N::BlockHash>) -> Self {
         self.valid_block_hashes.extend(hashes);
@@ -187,6 +229,12 @@ impl<N: Network> MockLedgerService<N> {
     /// Makes `advance_to_next_block` fail for the blocks with the given hashes, as a failed ledger write would.
     pub fn with_unwritable_block_hashes(mut self, hashes: impl IntoIterator<Item = N::BlockHash>) -> Self {
         self.unwritable_block_hashes.extend(hashes);
+        self
+    }
+
+    /// Makes the containment check fail for the given certificate IDs.
+    pub fn with_unreadable_certificate_ids(mut self, ids: impl IntoIterator<Item = Field<N>>) -> Self {
+        self.unreadable_certificate_ids.extend(ids);
         self
     }
 
@@ -286,6 +334,12 @@ impl<N: Network> MockLedgerService<N> {
         *self.proof_switch_nonce.lock() = nonce;
     }
 
+    /// Reports the given committed nonce of the deployment freeze from now on. It is zero until a test sets
+    /// another.
+    pub fn set_deployment_freeze_nonce(&self, nonce: u64) {
+        *self.deployment_freeze_nonce.lock() = nonce;
+    }
+
     /// Returns the number of calls of `current_committee`.
     pub fn num_committee_reads(&self) -> usize {
         self.num_committee_reads.load(Ordering::Relaxed)
@@ -301,8 +355,18 @@ impl<N: Network> MockLedgerService<N> {
     /// of the next block.
     fn check_proofless_transaction_is_active(&self, transaction: &Transaction<N>) -> Result<()> {
         let version = *self.consensus_version.lock();
-        if transaction.is_proofless() && version < ConsensusVersion::V25 {
-            bail!("[MockLedgerService] Proof-less transactions are inactive at {version:?}");
+        if let Some(signed) = transaction.proofless_execution()
+            && version < signed.body.call.function()?.consensus_version()
+        {
+            bail!("[MockLedgerService] Proof-less executions are inactive at {version:?}");
+        }
+        if let Some(signed) = transaction.builtin()
+            && version < signed.body.action.consensus_version()
+        {
+            bail!(
+                "[MockLedgerService] Built-in '{}' transactions are inactive at {version:?}",
+                signed.body.function_name()
+            );
         }
         Ok(())
     }
@@ -323,6 +387,17 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
     /// Returns the hash of the latest block in the canonical ledger.
     fn latest_block_hash(&self) -> N::BlockHash {
         self.height_to_round_and_hash.lock().last_key_value().map(|(_, (_, hash))| *hash).unwrap_or_default()
+    }
+
+    /// Returns `true` if the mock was made to report the prover puzzle as retired from this call on.
+    fn is_puzzle_retired(&self) -> bool {
+        let check = self.num_puzzle_retired_checks.fetch_add(1, Ordering::SeqCst);
+        self.puzzle_retired_from_check.is_some_and(|from| check >= from)
+    }
+
+    /// Returns `true` if the mock was made to report the solution cutoff as reached.
+    fn is_solution_cutoff_reached(&self) -> bool {
+        self.is_solution_cutoff_reached
     }
 
     /// Returns the latest block in the ledger.
@@ -432,8 +507,11 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         Ok(self.committee.clone())
     }
 
-    /// Returns `false` for all queries.
+    /// Returns `false`, unless the mock was configured to fail on the certificate ID.
     fn contains_certificate(&self, certificate_id: &Field<N>) -> Result<bool> {
+        if self.unreadable_certificate_ids.contains(certificate_id) {
+            bail!("[MockLedgerService] Unable to read certificate ID {}", fmt_id(certificate_id));
+        }
         trace!("[MockLedgerService] Contains certificate ID {} - false", fmt_id(certificate_id));
         Ok(false)
     }
@@ -510,7 +588,10 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         // The ledger checks a proof-less execution or a built-in transaction in full in place of a fee check,
         // including its signature.
         self.check_proofless_transaction_is_active(&transaction)?;
-        if let Some(signed) = transaction.intent() {
+        if let Some(signed) = transaction.proofless_execution() {
+            signed.verify()?;
+        }
+        if let Some(signed) = transaction.builtin() {
             signed.verify()?;
         }
         if self.invalid_fee_transaction_ids.contains(&transaction.id()) {
@@ -553,20 +634,23 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         false
     }
 
-    /// Returns the configured admission policy. Its vote state is the configured nonce of the proof switch at the
-    /// height after the latest one, from `PROOF_SWITCH_CONSENSUS_VERSION`.
+    /// Returns the configured admission policy. The vote state of each control is its configured nonce at the
+    /// height after the latest one, from the consensus version of the votes on the control.
     fn admission_policy(&self) -> AdmissionPolicy {
-        let is_active = *self.consensus_version.lock() >= PROOF_SWITCH_CONSENSUS_VERSION;
-        let votes = is_active.then(|| ControlVoteState {
-            height: self.latest_block_height() + 1,
-            nonce: *self.proof_switch_nonce.lock(),
-            freeze_nonce: 0,
-        });
-        AdmissionPolicy { votes, ..*self.admission_policy.lock() }
+        let version = *self.consensus_version.lock();
+        let height = self.latest_block_height() + 1;
+        let vote_state = |from: ConsensusVersion, nonce: &Mutex<u64>| {
+            (version >= from).then(|| VoteState { height, nonce: *nonce.lock() })
+        };
+        AdmissionPolicy {
+            switch_votes: vote_state(PROOF_SWITCH_CONSENSUS_VERSION, &self.proof_switch_nonce),
+            freeze_votes: vote_state(DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION, &self.deployment_freeze_nonce),
+            ..*self.admission_policy.lock()
+        }
     }
 
-    /// Returns `true` if a test set the vote message as passing, from `PROOF_SWITCH_CONSENSUS_VERSION`. Panics if
-    /// a test set it to panic.
+    /// Returns `true` if a test set the vote message as passing, from the consensus version of the message.
+    /// Panics if a test set it to panic.
     fn check_protocol_vote(&self, vote: &ProtocolVote<N>) -> Result<bool> {
         self.vote_tally_threads.lock().push(std::thread::current().id());
         // The lock is released before the wait.
@@ -576,7 +660,7 @@ impl<N: Network> LedgerService<N> for MockLedgerService<N> {
         }
         let panics = self.panicking_votes.lock().contains(&vote.vote);
         assert!(!panics, "[MockLedgerService] The tally of the vote panics");
-        let is_active = *self.consensus_version.lock() >= PROOF_SWITCH_CONSENSUS_VERSION;
+        let is_active = *self.consensus_version.lock() >= vote.vote.consensus_version();
         Ok(is_active && self.passing_votes.lock().contains(&vote.vote))
     }
 }

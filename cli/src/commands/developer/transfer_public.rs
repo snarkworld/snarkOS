@@ -13,8 +13,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{Developer, StoreFormat};
-use crate::helpers::args::prepare_endpoint;
+use super::{
+    DEFAULT_ENDPOINT,
+    Developer,
+    StoreFormat,
+    protocol_vote::{activation, endpoint_uri, fetch_height},
+};
+use crate::helpers::{args::parse_private_key, dev::get_development_key};
+use clap::builder::NonEmptyStringValueParser;
+#[cfg(test)]
+use snarkvm::ledger::block::BuiltinAction;
+use snarkvm::prelude::{Identifier, ProgramID};
+use std::str::FromStr;
+use zeroize::Zeroize;
+
 use snarkvm::{
     circuit::{Aleo, AleoTestnetV0, AleoV0},
     console::account::{KemBinding, ZAddress, ZSigningKey},
@@ -52,10 +64,26 @@ use std::{any::Any, fs, path::PathBuf};
 use ureq::http::Uri;
 use zeroize::Zeroizing;
 
-pub(super) const DEFAULT_EXPIRY_BLOCKS: u32 = 300;
+/// The default number of blocks, from the latest block, before the transaction expires (about 15 minutes).
+pub(super) const DEFAULT_TRANSACTION_EXPIRES_IN: u32 = 300;
+/// The smallest expiry of a proof-less transaction, in blocks from the latest block (`--expires-in`, and
+/// `--transaction-expires-in` of a vote submission): the transaction can enter the block after the latest
+/// one only if it expires later than that block.
+pub(super) const MIN_TRANSACTION_EXPIRES_IN: u32 = 2;
 
-#[derive(Clone, Copy, Debug, ValueEnum)]
+/// Fails unless a proof-less transaction that expires `expires_in` blocks after the latest block can enter
+/// the next block. `flag` names the option that sets `expires_in`.
+pub(super) fn ensure_transaction_expires_in(expires_in: u32, flag: &str) -> Result<()> {
+    ensure!(expires_in >= MIN_TRANSACTION_EXPIRES_IN, "{flag} must be at least {MIN_TRANSACTION_EXPIRES_IN} blocks");
+    Ok(())
+}
+
+/// The edition of `credits.aleo` that the commands call.
+const CREDITS_EDITION: u16 = 0;
+
+#[derive(Clone, Copy, Debug, ValueEnum, Default)]
 enum SigningScheme {
+    #[default]
     Legacy,
     #[value(name = "ml-dsa-65")]
     MlDsa65,
@@ -71,7 +99,7 @@ pub(super) struct KeyFile {
     details: KeyDetails,
 }
 
-#[derive(Debug, Args)]
+#[derive(Clone, Debug, Args, Default)]
 pub(super) struct KeyDetails {
     /// Public long address of the signer. Omit only for a public-only identity.
     #[arg(long)]
@@ -105,7 +133,7 @@ impl DerivePublicAddress {
 #[derive(Debug, Parser)]
 pub struct TransferPublic {
     #[command(flatten)]
-    options: IntentOptions,
+    options: ProoflessOptions,
     /// The legacy address or t-address receiving the transfer.
     #[arg(long)]
     recipient: String,
@@ -119,7 +147,7 @@ pub struct TransferPublic {
 #[command(subcommand_precedence_over_arg = true)]
 pub struct StakePublic {
     #[command(flatten)]
-    options: IntentOptions,
+    options: ProoflessOptions,
     #[command(subcommand)]
     action: StakeAction,
 }
@@ -194,56 +222,91 @@ pub(super) enum StakeAction {
     SetValidatorState(SetValidatorStateArgs),
 }
 
-/// Direct staking commands share their arguments and call construction with `stake-public`.
+/// The key, fee, expiry and broadcast options of each command that sends a proof-less execution.
 #[derive(Debug, Args)]
-pub struct StakeCommand<T: Args> {
+#[command(
+    group(clap::ArgGroup::new("mode").required(true).multiple(false)),
+    group(clap::ArgGroup::new("key").required(true).multiple(false))
+)]
+pub(super) struct ProoflessOptions {
     #[command(flatten)]
-    options: IntentOptions,
-    #[command(flatten)]
-    action: T,
+    pub(super) details: KeyDetails,
+    /// The exclusive expiry height.
+    #[arg(long, conflicts_with = "expires_in")]
+    pub(super) expires_at: Option<u32>,
+    /// The number of blocks, from the latest block, after which the transaction can no longer be included.
+    #[clap(long, default_value_t = DEFAULT_TRANSACTION_EXPIRES_IN, value_parser=clap::value_parser!(u32).range(2..))]
+    pub(super) expires_in: u32,
+    /// The private key that signs the transaction and pays its fee.
+    #[clap(short = 'p', long, group = "key", value_parser=NonEmptyStringValueParser::default())]
+    pub(super) private_key: Option<String>,
+    /// Specify the path to a file containing the private key that signs the transaction and pays its fee.
+    #[clap(long, group = "key", value_parser=NonEmptyStringValueParser::default())]
+    pub(super) private_key_file: Option<String>,
+    /// Use a developer validator key to sign the transaction.
+    #[clap(long, group = "key")]
+    pub(super) dev_key: Option<u16>,
+    /// The endpoint to query node state from and broadcast to (if set to broadcast).
+    ///
+    /// The given value is expected to be the base URL, e.g., "https://mynode.com", and will be extended automatically
+    /// to fit the API version, network type and query. A base URL that does not end in "/v1" or "/v2" gets "/v2".
+    #[clap(short, long, alias="query", default_value=DEFAULT_ENDPOINT, verbatim_doc_comment)]
+    pub(super) endpoint: String,
+    /// The priority fee in microcredits.
+    #[clap(long, default_value_t = 0)]
+    pub(super) priority_fee: u64,
+    /// Set the URL used to broadcast the transaction (if no value is given, the query endpoint is used).
+    ///
+    /// The given value is expected the full URL of the endpoint, not just the base URL, e.g., "https://mynode.com/v2/testnet/transaction/broadcast".
+    #[clap(short, long, group = "mode", verbatim_doc_comment)]
+    pub(super) broadcast: Option<Option<Uri>>,
+    /// Performs a dry-run of transaction generation.
+    #[clap(short, long, group = "mode")]
+    pub(super) dry_run: bool,
+    /// Store generated transaction to a local file.
+    #[clap(long, group = "mode")]
+    pub(super) store: Option<String>,
+    /// If --store is specified, the format in which the transaction should be stored : string or
+    /// bytes, by default : bytes.
+    #[clap(long, value_enum, default_value_t = StoreFormat::Bytes, requires="store")]
+    pub(super) store_format: StoreFormat,
+    /// Wait for the transaction to be accepted by the network, and fail if it is rejected. Requires --broadcast.
+    #[clap(long, requires = "broadcast")]
+    pub(super) wait: bool,
+    /// Timeout in seconds when waiting for transaction confirmation. Default is 60 seconds.
+    #[clap(long, default_value_t = 60, requires = "wait")]
+    pub(super) timeout: u64,
 }
 
-impl<T: Args> StakeCommand<T> {
-    pub(super) fn parse<N: Network>(self, action: impl FnOnce(T) -> StakeAction) -> Result<String> {
-        StakePublic { options: self.options, action: action(self.action) }.parse::<N>()
+impl Drop for ProoflessOptions {
+    /// Zeroize the private key when the options go out of scope.
+    fn drop(&mut self) {
+        if let Some(mut pk) = self.private_key.take() {
+            pk.zeroize()
+        }
     }
 }
 
-#[derive(Debug, Args)]
-#[command(group(clap::ArgGroup::new("mode").required(true).multiple(false)))]
-pub(super) struct IntentOptions {
-    #[command(flatten)]
-    key: KeyFile,
-    /// The priority fee in microcredits.
-    #[arg(long, default_value_t = 0)]
-    priority_fee: u64,
-    /// The exclusive expiry block height. Defaults to the current height plus 300 blocks.
-    #[arg(long)]
-    pub(super) expires_at: Option<u32>,
-    /// The number of blocks from the tip until expiry. Defaults to 300.
-    #[arg(long,conflicts_with="expires_at",value_parser=clap::value_parser!(u32).range(2..))]
-    pub(super) expires_in: Option<u32>,
-    /// The REST base URL of the development network.
-    #[arg(short, long)]
-    pub(super) endpoint: Uri,
-    /// Broadcast the transaction. An optional full URL overrides the broadcast endpoint.
-    #[arg(short, long, group = "mode")]
-    broadcast: Option<Option<Uri>>,
-    /// Print the signed transaction as JSON.
-    #[arg(short, long, group = "mode")]
-    dry_run: bool,
-    /// Write the signed transaction to a local file.
-    #[arg(long, group = "mode")]
-    store: Option<String>,
-    /// The format of the stored transaction.
-    #[arg(long, value_enum, default_value_t = StoreFormat::Bytes, requires = "store")]
-    store_format: StoreFormat,
-    /// Wait for the transaction to be confirmed.
-    #[arg(long, requires = "broadcast")]
-    wait: bool,
-    /// The confirmation timeout in seconds.
-    #[arg(long, default_value_t = 60, requires = "wait")]
-    timeout: u64,
+impl ProoflessOptions {
+    /// Returns the key that signs the transaction. Unlike [`parse_private_key`], this prints no key.
+    pub(super) fn private_key<N: Network>(&self) -> Result<PrivateKey<N>> {
+        match self.dev_key {
+            Some(index) => get_development_key(index),
+            None => parse_private_key::<N>(self.private_key.clone(), self.private_key_file.clone(), None),
+        }
+    }
+
+    fn signing_key<N: Network>(&self) -> Result<SigningKey<N>> {
+        if self.details.is_legacy() {
+            return Ok(SigningKey::Legacy(self.private_key()?));
+        }
+        let path = self.private_key_file.as_ref().context("Identity keys require --private-key-file")?;
+        self.details.read(std::path::Path::new(path))
+    }
+
+    pub(super) fn send<N: Network>(&self, call: ProoflessCall<N>) -> Result<String> {
+        self.submit(IntentAction::Call(call), "credits.aleo public call")
+    }
 }
 
 enum SigningKey<N: Network> {
@@ -381,17 +444,30 @@ impl StakeAction {
     }
 }
 
-fn ensure_call_is_valid<N: Network>(call: &ProoflessCall<N>, signer: &BuiltinAddress<N>) -> Result<()> {
+/// Returns the call of a `credits.aleo` function with the given inputs, in the order of the function.
+pub(super) fn credits_call<N: Network>(
+    function: ProoflessFunction,
+    inputs: Vec<Literal<N>>,
+) -> Result<ProoflessCall<N>> {
+    let inputs = inputs.into_iter().map(Plaintext::from).collect();
+    ProoflessCall::new(ProgramID::credits(), CREDITS_EDITION, Identifier::from_str(function.name())?, inputs)
+}
+
+pub(super) fn parse_address<N: Network>(address: &str, name: &str) -> Result<Literal<N>> {
+    Ok(match parse_public_address(address).with_context(|| format!("Failed to parse the {name} address"))? {
+        BuiltinAddress::Legacy(a) => Literal::Address(a),
+        BuiltinAddress::Transparent(a) => Literal::Transparent(a),
+    })
+}
+
+pub(super) fn ensure_call_is_valid<N: Network>(call: &ProoflessCall<N>, signer: &BuiltinAddress<N>) -> Result<()> {
     let result = match N::ID {
         MainnetV0::ID => evaluate_call::<MainnetV0, AleoV0>(call, signer),
         TestnetV0::ID => evaluate_call::<TestnetV0, AleoTestnetV0>(call, signer),
         unknown_id => bail!("Unknown network ID ({unknown_id})"),
     };
     if let Err(error) = result {
-        bail!(
-            "The network refuses this '{}' transaction from {signer:?}: {error}. Nothing was sent",
-            call.function_name
-        );
+        bail!("The network refuses this '{}' transaction from {signer}: {error}. Nothing was sent", call.function_name);
     }
     Ok(())
 }
@@ -421,7 +497,7 @@ fn evaluate_call<N: Network, A: Aleo<Network = N>>(call: &dyn Any, signer: &dyn 
 }
 
 /// Returns the microcredits that the call takes from the public balance of the signer, without the fee.
-fn debit_of<N: Network>(call: &ProoflessCall<N>) -> Result<u64> {
+pub(super) fn debit_of<N: Network>(call: &ProoflessCall<N>) -> Result<u64> {
     // The position of the amount in the inputs of each function that debits the signer.
     let amount_index = match call.function()? {
         ProoflessFunction::BondValidator | ProoflessFunction::TransferPublic => 1,
@@ -438,7 +514,7 @@ fn debit_of<N: Network>(call: &ProoflessCall<N>) -> Result<u64> {
 
 /// Fails unless the public balance of the signer covers the fee and `debit`, the microcredits that the
 /// call takes. The network debits the fee before it runs the call, so the call cannot pay the fee.
-fn ensure_balance_covers(debit: u64, total_fee: u64, public_balance: u64) -> Result<()> {
+pub(super) fn ensure_balance_covers(debit: u64, total_fee: u64, public_balance: u64) -> Result<()> {
     let required = debit.checked_add(total_fee).ok_or_else(|| anyhow!("The amount and the fee overflow"))?;
     ensure!(
         public_balance >= required,
@@ -447,29 +523,21 @@ fn ensure_balance_covers(debit: u64, total_fee: u64, public_balance: u64) -> Res
     Ok(())
 }
 
-impl IntentOptions {
-    pub(super) fn from_freeze_options(options: &super::ExecuteOptions, details: KeyDetails) -> Result<Self> {
-        ensure!(options.record.is_none(), "Protocol votes require a public fee");
-        let path =
-            options.private_key_file.as_ref().context("From V25, submit protocol votes with --private-key-file")?;
-        Ok(Self {
-            key: KeyFile { private_key_file: path.into(), details },
-            priority_fee: options.priority_fee,
-            expires_at: None,
-            expires_in: None,
-            endpoint: options.endpoint.parse()?,
-            broadcast: options.broadcast.clone(),
-            dry_run: options.dry_run,
-            store: options.store.clone(),
-            store_format: options.store_format,
-            wait: options.wait,
-            timeout: options.timeout,
-        })
+impl ProoflessOptions {
+    fn submit<N: Network>(&self, action: IntentAction<N>, operation: &str) -> Result<String> {
+        let endpoint = endpoint_uri::<N>(&self.endpoint)?;
+        self.submit_at(action, operation, &endpoint, None)
     }
 
-    pub(super) fn submit<N: Network>(&self, action: IntentAction<N>, operation: &str) -> Result<String> {
-        let key = self.key.read::<N>()?;
-        let (signer, kem) = self.key.details.identity(&key)?;
+    pub(super) fn submit_at<N: Network>(
+        &self,
+        action: IntentAction<N>,
+        operation: &str,
+        endpoint: &Uri,
+        vote_height: Option<(u32, u32)>,
+    ) -> Result<String> {
+        let key = self.signing_key::<N>()?;
+        let (signer, kem) = self.details.identity(&key)?;
         let debit = match &action {
             IntentAction::Call(call) => {
                 ensure_call_is_valid(call, &signer)?;
@@ -477,39 +545,44 @@ impl IntentOptions {
             }
             IntentAction::ProtocolVote(_) => 0,
         };
-        let activation = N::CONSENSUS_HEIGHT(snarkvm::prelude::ConsensusVersion::V25)?;
-        ensure!(activation != u32::MAX, "V25 is unscheduled on this network");
-        let endpoint = prepare_endpoint(self.endpoint.clone())?;
-        let height = Developer::http_get_json::<N, u32>(&endpoint, "block/height/latest")?
-            .context("The node did not return its latest height")?;
-        let next_height = height.checked_add(1).context("The next block height exceeds u32")?;
-        ensure!(next_height >= activation, "{operation} activates at block {activation}");
-        let expires_at = match self.expires_at {
-            Some(expires_at) => expires_at,
-            None => height
-                .checked_add(self.expires_in.unwrap_or(DEFAULT_EXPIRY_BLOCKS))
-                .context("The default expiry exceeds u32")?,
+        let height = match vote_height {
+            Some((tip, _)) => tip,
+            None => fetch_height::<N>(endpoint)?,
         };
+        if let IntentAction::Call(call) = &action {
+            ensure_proofless_executions_accepted(call, height)?;
+        }
+        let next_height = height.checked_add(1).context("No next block")?;
+        let expires_at = match self.expires_at {
+            Some(h) => h,
+            None => height.checked_add(self.expires_in).context("Expiry exceeds u32")?,
+        };
+        let expires_at = vote_height.map_or(expires_at, |(_, expires)| expires.min(expires_at));
         ensure!(expires_at > next_height, "The expiry must be after candidate block {next_height}");
 
-        let [genesis] = Developer::http_get_json::<N, [N::BlockHash; 1]>(&endpoint, "blocks/hashes?start=0&end=1")?
+        let [genesis] = Developer::http_get_json::<N, [N::BlockHash; 1]>(endpoint, "blocks/hashes?start=0&end=1")?
             .context("The node did not return the genesis hash")?;
-        let state_root =
-            Developer::http_get_json::<N, Option<N::StateRoot>>(&endpoint, &format!("stateRoot/{height}"))?
-                .flatten()
-                .context("The node did not return the state root at its latest height")?;
+        let state_root = Developer::http_get_json::<N, Option<N::StateRoot>>(endpoint, &format!("stateRoot/{height}"))?
+            .flatten()
+            .context("The node did not return the state root at its latest height")?;
         let check_balance = self.store.is_none()
             || !matches!(&action, IntentAction::Call(call) if call.function()? == ProoflessFunction::TransferPublic);
-        let transaction =
-            self.sign_transaction(action, (genesis, state_root, expires_at), (key, signer, kem), &mut rand::rng())?;
+        let transaction = sign_transaction(
+            action,
+            (genesis, state_root, expires_at),
+            (key, signer, kem),
+            self.priority_fee,
+            rand::rng().random(),
+            &mut rand::rng(),
+        )?;
         // Stored transfers can be prepared before funding. The VM checks the fee on admission.
         if check_balance {
-            let balance = Developer::get_public_balance::<N>(&endpoint, &signer.plaintext())?.unwrap_or(0);
+            let balance = Developer::get_public_balance::<N>(endpoint, &signer.plaintext())?.unwrap_or(0);
             ensure_balance_covers(debit, *transaction.fee_amount()?, balance)?;
         }
 
         Developer::handle_transaction(
-            Some(&endpoint),
+            Some(endpoint),
             &self.broadcast,
             self.dry_run,
             &self.store,
@@ -530,41 +603,94 @@ impl IntentOptions {
         expires_at: u32,
         rng: &mut R,
     ) -> Result<Transaction<N>> {
-        let key = self.key.read::<N>()?;
-        let (signer, kem) = self.key.details.identity(&key)?;
-        self.sign_transaction(action, (genesis, state_root, expires_at), (key, signer, kem), rng)
-    }
-
-    fn sign_transaction<N: Network, R: Rng + CryptoRng>(
-        &self,
-        action: IntentAction<N>,
-        (genesis, state_root, expires_at): (N::BlockHash, N::StateRoot, u32),
-        (key, signer, kem): (SigningKey<N>, BuiltinAddress<N>, KemBinding),
-        rng: &mut R,
-    ) -> Result<Transaction<N>> {
-        let mut body = IntentBody {
-            network: N::ID,
-            genesis,
-            state_root,
-            expires_at,
-            base_fee: 0,
-            priority_fee: self.priority_fee,
-            salt: rng.random(),
-            signer,
+        let key = self.signing_key::<N>()?;
+        let (signer, kem) = self.details.identity(&key)?;
+        sign_transaction(
             action,
-        };
-        body.base_fee = body.minimum_base_fee_for(match self.key.details.scheme {
-            SigningScheme::Legacy => BuiltinScheme::Legacy,
-            SigningScheme::MlDsa65 => BuiltinScheme::MlDsa65,
-            SigningScheme::P521 => BuiltinScheme::P521,
-        })?;
-        let signed = match key {
-            SigningKey::Legacy(key) => SignedIntent::sign_legacy(body, &key, rng)?,
-            SigningKey::MlDsa65(key) => SignedIntent::sign_identity(body, ZSigningKey::MlDsa65(&key), kem)?,
-            SigningKey::P521(key) => SignedIntent::sign_identity(body, ZSigningKey::P521(&key), kem)?,
-        };
-        Transaction::from_intent(signed)
+            (genesis, state_root, expires_at),
+            (key, signer, kem),
+            self.priority_fee,
+            rng.random(),
+            rng,
+        )
     }
+}
+
+fn sign_transaction<N: Network, R: Rng + CryptoRng>(
+    action: IntentAction<N>,
+    (genesis, state_root, expires_at): (N::BlockHash, N::StateRoot, u32),
+    (key, signer, kem): (SigningKey<N>, BuiltinAddress<N>, KemBinding),
+    priority_fee: u64,
+    salt: [u8; 32],
+    rng: &mut R,
+) -> Result<Transaction<N>> {
+    let mut body =
+        IntentBody { network: N::ID, genesis, state_root, expires_at, base_fee: 0, priority_fee, salt, signer, action };
+    body.base_fee = body.minimum_base_fee_for(match &key {
+        SigningKey::Legacy(_) => BuiltinScheme::Legacy,
+        SigningKey::MlDsa65(_) => BuiltinScheme::MlDsa65,
+        SigningKey::P521(_) => BuiltinScheme::P521,
+    })?;
+    let signed = match key {
+        SigningKey::Legacy(key) => SignedIntent::sign_legacy(body, &key, rng)?,
+        SigningKey::MlDsa65(key) => SignedIntent::sign_identity(body, ZSigningKey::MlDsa65(&key), kem)?,
+        SigningKey::P521(key) => SignedIntent::sign_identity(body, ZSigningKey::P521(&key), kem)?,
+    };
+    Transaction::from_intent(signed)
+}
+
+/// Fails unless the block after the latest one, at `height`, accepts a proof-less execution of this call.
+fn ensure_proofless_executions_accepted<N: Network>(call: &ProoflessCall<N>, height: u32) -> Result<()> {
+    let next_height = height.saturating_add(1);
+    let version = N::CONSENSUS_VERSION(next_height)?;
+    let accepted_from = call.function()?.consensus_version();
+    ensure!(
+        version >= accepted_from,
+        "Proof-less executions are accepted from {}; block {next_height} is at {version:?}",
+        activation::<N>(accepted_from)
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+impl<N: Network> From<ProoflessCall<N>> for IntentPayload<N> {
+    fn from(call: ProoflessCall<N>) -> Self {
+        Self(IntentAction::Call(call))
+    }
+}
+
+#[cfg(test)]
+pub(super) struct IntentPayload<N: Network>(IntentAction<N>);
+
+#[cfg(test)]
+impl<N: Network> From<BuiltinAction<N>> for IntentPayload<N> {
+    fn from(BuiltinAction::ProtocolVote(vote): BuiltinAction<N>) -> Self {
+        Self(IntentAction::ProtocolVote(vote))
+    }
+}
+
+/// Builds and signs a proof-less transaction for the given payload, with the minimum base fee.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_transaction<N: Network, R: Rng + CryptoRng>(
+    private_key: &PrivateKey<N>,
+    payload: impl Into<IntentPayload<N>>,
+    priority_fee: u64,
+    genesis: N::BlockHash,
+    state_root: N::StateRoot,
+    expires_at: u32,
+    salt: [u8; 32],
+    rng: &mut R,
+) -> Result<Transaction<N>> {
+    let signer = BuiltinAddress::Legacy(Address::try_from(private_key)?);
+    sign_transaction(
+        payload.into().0,
+        (genesis, state_root, expires_at),
+        (SigningKey::Legacy(*private_key), signer, KemBinding::NONE),
+        priority_fee,
+        salt,
+        rng,
+    )
 }
 
 #[cfg(test)]
@@ -696,15 +822,18 @@ mod tests {
             let transaction =
                 command.options.build_transaction(command.action::<N>()?, genesis, state_root, expires_at, rng)?;
             assert!(transaction.is_proofless_execution());
-            let signed = transaction.intent().context("Expected a proof-less transaction")?;
+            let signed = transaction.proofless_execution().context("Expected a proof-less transaction")?;
             signed.verify()?;
-            assert_eq!(signed.body.signer, signer);
-            assert_eq!(signed.body.action, IntentAction::transfer_public(recipient, 1_000_000));
-            assert_eq!(signed.body.genesis, genesis);
-            assert_eq!(signed.body.state_root, state_root);
-            assert_eq!(signed.body.expires_at, 420);
-            assert_eq!(signed.body.base_fee, signed.body.minimum_base_fee_for(signed.scheme())?);
-            assert_eq!(signed.body.priority_fee, 123);
+            assert_eq!(signed.body.header.signer, signer);
+            assert_eq!(
+                IntentAction::Call(signed.body.call.clone()),
+                IntentAction::transfer_public(recipient, 1_000_000)
+            );
+            assert_eq!(signed.body.header.genesis, genesis);
+            assert_eq!(signed.body.header.state_root, state_root);
+            assert_eq!(signed.body.header.expires_at, 420);
+            assert_eq!(signed.body.header.base_fee, signed.minimum_base_fee()?);
+            assert_eq!(signed.body.header.priority_fee, 123);
             assert_eq!(Transaction::<N>::from_bytes_le(&transaction.to_bytes_le()?)?, transaction);
             assert_eq!(serde_json::from_str::<Transaction<N>>(&transaction.to_string())?, transaction);
         }
@@ -907,10 +1036,10 @@ mod tests {
                 &mut rand::rng(),
             )?;
             assert!(tx.is_proofless_execution());
-            let signed = tx.intent().context("Expected a proof-less transaction")?;
-            assert_eq!(signed.body.signer, BuiltinAddress::Transparent(signer));
-            assert_eq!(signed.body.action, expected_action);
-            assert_eq!(signed.body.base_fee, signed.body.minimum_base_fee_for(signed.scheme())?);
+            let signed = tx.proofless_execution().context("Expected a proof-less transaction")?;
+            assert_eq!(signed.body.header.signer, BuiltinAddress::Transparent(signer));
+            assert_eq!(IntentAction::Call(signed.body.call.clone()), expected_action);
+            assert_eq!(signed.body.header.base_fee, signed.minimum_base_fee()?);
             signed.verify()?;
             assert_eq!(Transaction::<N>::from_bytes_le(&tx.to_bytes_le()?)?, tx);
             assert_eq!(serde_json::from_str::<Transaction<N>>(&tx.to_string())?, tx);
@@ -926,5 +1055,277 @@ mod tests {
             &signer_text,
         ]))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+    use snarkvm::{
+        ledger::block::{ConfirmedTransaction, PROOFLESS_EXECUTION_CONSENSUS_VERSION},
+        prelude::{Field, FromBytes, MainnetV0, TestRng, ToBytes, U64, Uniform},
+        synthesizer::program::FinalizeOperation,
+    };
+
+    type CurrentNetwork = MainnetV0;
+
+    /// The inputs, the ID and the wire bytes of snarkVM's test vector
+    /// `ledger/block/tests/fixtures/proofless_transfer_public_v1.json`.
+    const SIGNER_KEY_SEED: u64 = 3;
+    const SIGNATURE_RNG_SEED: u64 = 1097622895;
+    const RECIPIENT: &str = "aleo15l76x7yla35rx7hmj89dse3t8e5at0j56f8cxmun9qyd5cqvqvzs7r96lc";
+    const AMOUNT: u64 = 100_000_000;
+    const PRIORITY_FEE: u64 = 7;
+    const BASE_FEE: u64 = 3_021;
+    const EXPIRES_AT: u32 = 420;
+    const TRANSACTION_ID: &str = "at15shvqha4akhaw0hhsfykntk6hwhcnls8kw80jms7yyzfnxjncvrskl29gk";
+    const WIRE_HEX: &str = "0104a42ec05fb5edafd73ef7824969aedabbaf89fe07b38ef96e1e2104999a53c3070100000100000000000000000000000000000000000000000000000000000000000000076372656469747304616c656f00000f7472616e736665725f7075626c696302000000a7fda3789fec68337afb91cad8662b3e69d5be54d24f836f932808da600c0305000c0000e1f50500000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0200000000000000000000000000000000000000000000000000000000000000a4010000aa0a000000000000070000000000000000dde8930c41b61c7c010bf37c24af9b3c25acb86f1d24aae6ede2a691e97d520200dde8930c41b61c7c010bf37c24af9b3c25acb86f1d24aae6ede2a691e97d52026920cd6c284f82a86bf2839135d09d73c188a980ec8dbe3603a59dc214c7e10160ec03b7e2a5321682b7077717347a1a2a55ce3a78e298751928d4443161db03249e2bdf76894c1d1c08e234b2ae811a0f4d1cd9e248d3740f769805b1828f009c6086985865ff21d74e338de2d33f1d25b7fc04b6e7afc734352d3cbdc92b00";
+
+    /// Returns the call that transfers `amount` microcredits to `recipient`.
+    fn transfer_call(recipient: Address<CurrentNetwork>, amount: u64) -> ProoflessCall<CurrentNetwork> {
+        let inputs = vec![Literal::Address(recipient), Literal::U64(U64::new(amount))];
+        credits_call(ProoflessFunction::TransferPublic, inputs).unwrap()
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
+    /// The salt of the test vector: the bytes `0..32`.
+    fn vector_salt() -> [u8; 32] {
+        std::array::from_fn(|index| index as u8)
+    }
+
+    /// The ARC-53 vector keeps its original wire bytes and ID. A new call uses the active address price.
+    #[test]
+    fn test_build_matches_the_vm_test_vector() {
+        let private_key = PrivateKey::<CurrentNetwork>::try_from(Field::from_u64(SIGNER_KEY_SEED)).unwrap();
+        let recipient = Address::from_str(RECIPIENT).unwrap();
+        let genesis = Field::<CurrentNetwork>::from_u64(1).into();
+        let state_root = Field::<CurrentNetwork>::from_u64(2).into();
+
+        let transaction = build_transaction::<CurrentNetwork, _>(
+            &private_key,
+            transfer_call(recipient, AMOUNT),
+            PRIORITY_FEE,
+            genesis,
+            state_root,
+            EXPIRES_AT,
+            vector_salt(),
+            &mut TestRng::from_seed(SIGNATURE_RNG_SEED),
+        )
+        .unwrap();
+        let signed = transaction.proofless_execution().unwrap();
+        signed.verify().unwrap();
+        assert_eq!(signed.body.header.signer, Address::try_from(&private_key).unwrap().into());
+        assert_eq!(signed.body.call, transfer_call(recipient, AMOUNT));
+        assert_eq!(signed.body.header.base_fee, BASE_FEE);
+        assert_eq!(signed.body.header.base_fee, signed.body.minimum_base_fee().unwrap());
+        assert_eq!(*transaction.fee_amount().unwrap(), BASE_FEE + PRIORITY_FEE);
+        let reference = Transaction::<CurrentNetwork>::from_bytes_le(&hex::decode(WIRE_HEX).unwrap()).unwrap();
+        assert_eq!(reference.id().to_string(), TRANSACTION_ID);
+        let mut original = reference.proofless_execution().unwrap().body.clone();
+        assert_eq!(original.header.base_fee, 2_730);
+        original.header.base_fee = BASE_FEE;
+        assert_eq!(signed.body, original);
+        let wire = transaction.to_bytes_le().unwrap();
+        assert_eq!(wire.len(), 425);
+        assert_eq!(hex(&reference.to_bytes_le().unwrap()), WIRE_HEX);
+        assert_eq!(Transaction::<CurrentNetwork>::from_bytes_le(&wire).unwrap(), transaction);
+        assert_eq!(serde_json::from_str::<Transaction<CurrentNetwork>>(&transaction.to_string()).unwrap(), transaction);
+
+        // A changed byte of the body or of the signature does not parse into a valid transaction.
+        for index in [40, wire.len() - 1] {
+            let mut tampered = wire.clone();
+            tampered[index] ^= 1;
+            if let Ok(transaction) = Transaction::<CurrentNetwork>::from_bytes_le(&tampered) {
+                assert!(transaction.proofless_execution().unwrap().verify().is_err());
+            }
+        }
+    }
+
+    /// The balance check counts the amount of the transfer and the fee.
+    #[test]
+    fn test_the_balance_covers_the_amount_and_the_fee() {
+        let recipient = Address::from_str(RECIPIENT).unwrap();
+        let transfer = transfer_call(recipient, AMOUNT);
+        assert_eq!(debit_of(&transfer).unwrap(), AMOUNT);
+        ensure_balance_covers(AMOUNT, BASE_FEE, AMOUNT + BASE_FEE).unwrap();
+        let error = ensure_balance_covers(AMOUNT, BASE_FEE, AMOUNT + BASE_FEE - 1).unwrap_err().to_string();
+        assert!(error.contains("insufficient to pay 100000000 microcredits and a fee of 3021"), "{error}");
+        // No address is refused as the recipient, the signer included.
+        let key = PrivateKey::<CurrentNetwork>::try_from(Field::from_u64(SIGNER_KEY_SEED)).unwrap();
+        ensure_call_is_valid(&transfer, &Address::try_from(&key).unwrap().into()).unwrap();
+        ensure_call_is_valid(&transfer, &recipient.into()).unwrap();
+    }
+
+    /// The salt sets a transfer's ID, and the signing randomness does not: a fresh salt gives each
+    /// transfer an ID of its own.
+    #[test]
+    fn test_the_salt_sets_the_id() {
+        let rng = &mut TestRng::default();
+        let private_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let recipient = Address::from_str(RECIPIENT).unwrap();
+        let mut build = |salt: [u8; 32]| {
+            build_transaction::<CurrentNetwork, _>(
+                &private_key,
+                transfer_call(recipient, AMOUNT),
+                0,
+                Field::<CurrentNetwork>::from_u64(1).into(),
+                Field::<CurrentNetwork>::from_u64(2).into(),
+                EXPIRES_AT,
+                salt,
+                rng,
+            )
+            .unwrap()
+        };
+        let (first, second, other) = (build([1; 32]), build([1; 32]), build([2; 32]));
+        assert_ne!(first, second);
+        assert_eq!(first.id(), second.id());
+        assert_ne!(first.id(), other.id());
+    }
+
+    /// With `--wait`, the command succeeds on an accepted transfer and fails on a rejected one, which pays
+    /// only its fee. Both come back under the ID the command printed.
+    #[test]
+    fn test_wait_tells_an_accepted_transfer_from_a_rejected_one() {
+        let rng = &mut TestRng::default();
+        let private_key = PrivateKey::<CurrentNetwork>::new(rng).unwrap();
+        let recipient = Address::from_str(RECIPIENT).unwrap();
+        let genesis = Field::<CurrentNetwork>::from_u64(1).into();
+        let state_root = Field::<CurrentNetwork>::from_u64(2).into();
+        let transaction = build_transaction::<CurrentNetwork, _>(
+            &private_key,
+            transfer_call(recipient, AMOUNT),
+            0,
+            genesis,
+            state_root,
+            1,
+            [0; 32],
+            rng,
+        )
+        .unwrap();
+        let id = transaction.id();
+        let mut operation =
+            || FinalizeOperation::UpdateKeyValue(Uniform::rand(rng), Uniform::rand(rng), Uniform::rand(rng));
+        // Read each confirmed transaction from its JSON, as the command reads the node's response.
+        let from_response = |confirmed: ConfirmedTransaction<CurrentNetwork>| {
+            serde_json::from_str::<ConfirmedTransaction<CurrentNetwork>>(&serde_json::to_string(&confirmed).unwrap())
+                .unwrap()
+        };
+
+        let operations = vec![operation(), operation(), operation()];
+        let accepted = from_response(
+            ConfirmedTransaction::accepted_proofless_execution(0, transaction.clone(), operations).unwrap(),
+        );
+        assert_eq!(accepted.id(), id);
+        Developer::ensure_accepted(&accepted, &id).unwrap();
+
+        let rejected = from_response(
+            ConfirmedTransaction::rejected_proofless_execution(0, transaction, vec![operation()]).unwrap(),
+        );
+        assert_eq!(rejected.id(), id);
+        let error = Developer::ensure_accepted(&rejected, &id).unwrap_err();
+        assert_eq!(error.to_string(), format!("❌ Proof-less execution {id} was rejected, and only its fee was paid"));
+    }
+
+    #[test]
+    fn test_parse_commands() {
+        use crate::commands::{CLI, Command, DeveloperCommand};
+        let parse = |args: &[&str]| CLI::try_parse_from([&["snarkos", "developer", "transfer-public"], args].concat());
+        let cli = parse(&[
+            "--recipient",
+            RECIPIENT,
+            "--amount",
+            "1000000",
+            "--private-key-file",
+            "key",
+            "--endpoint",
+            "http://localhost:3030",
+            "--broadcast",
+            "--wait",
+        ])
+        .unwrap();
+        let Command::Developer(developer) = cli.command else { panic!("expected a developer command") };
+        let DeveloperCommand::TransferPublic(command) = developer.command else { panic!("expected transfer-public") };
+        assert_eq!(command.recipient, RECIPIENT);
+        let options = &command.options;
+        assert_eq!(
+            (command.amount, options.priority_fee, options.expires_in),
+            (1_000_000, 0, DEFAULT_TRANSACTION_EXPIRES_IN)
+        );
+        assert_eq!(options.private_key_file.as_deref(), Some("key"));
+        assert_eq!(options.broadcast, Some(None));
+        assert!(options.wait);
+        assert_eq!(
+            command.action::<CurrentNetwork>().unwrap(),
+            IntentAction::Call(transfer_call(Address::from_str(RECIPIENT).unwrap(), 1_000_000))
+        );
+        // A key and a mode are required, and exclusive.
+        assert!(parse(&["--recipient", RECIPIENT, "--amount", "1", "--dry-run"]).is_err());
+        assert!(parse(&["--recipient", RECIPIENT, "--amount", "1", "--private-key-file", "key"]).is_err());
+        assert!(
+            parse(&[
+                "--recipient",
+                RECIPIENT,
+                "--amount",
+                "1",
+                "--private-key-file",
+                "key",
+                "--dry-run",
+                "--broadcast"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--recipient",
+                RECIPIENT,
+                "--amount",
+                "1",
+                "--private-key-file",
+                "key",
+                "--dry-run",
+                "--dev-key",
+                "0"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--recipient",
+                RECIPIENT,
+                "--amount",
+                "1",
+                "--private-key-file",
+                "key",
+                "--dry-run",
+                "--expires-in",
+                "10",
+                "--priority-fee",
+                "5"
+            ])
+            .is_ok()
+        );
+    }
+
+    /// Before `V25`, the command refuses to build a transaction the network would refuse.
+    #[test]
+    fn test_proofless_executions_refused_before_v25() {
+        assert_eq!(PROOFLESS_EXECUTION_CONSENSUS_VERSION, snarkvm::prelude::ConsensusVersion::V25);
+        let recipient = Address::from_str(RECIPIENT).unwrap();
+        let transfer = transfer_call(recipient, 1);
+        assert_eq!(transfer.function().unwrap().consensus_version(), PROOFLESS_EXECUTION_CONSENSUS_VERSION);
+        let v25_height = <CurrentNetwork as Network>::CONSENSUS_HEIGHT(PROOFLESS_EXECUTION_CONSENSUS_VERSION).unwrap();
+        let error = ensure_proofless_executions_accepted(&transfer, 0).unwrap_err();
+        assert!(error.to_string().contains("accepted from V25"), "{error}");
+        match v25_height {
+            u32::MAX => assert!(error.to_string().contains("once it is scheduled"), "{error}"),
+            activation => {
+                assert!(ensure_proofless_executions_accepted(&transfer, activation - 2).is_err());
+                assert!(ensure_proofless_executions_accepted(&transfer, activation - 1).is_ok());
+                assert!(ensure_proofless_executions_accepted(&transfer, activation).is_ok());
+            }
+        }
     }
 }

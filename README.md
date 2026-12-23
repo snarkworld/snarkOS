@@ -11,7 +11,7 @@
 
 ## Transparent public transfers on a local devnet
 
-Cargo pins the matching [snarkVM revision](https://github.com/snarkworld/snarkVM/commit/ed82b028462bfc1b53c34ae0f8fddc9ab9e69a7f) for this development network. The validator wire format requires matching builds on every development node.
+Cargo pins the matching [snarkVM revision](https://github.com/snarkworld/snarkVM/commit/2d749fd4beba0dc539a400718abb6563f822de22) for this development network. The validator wire format requires matching builds on every development node.
 
 Derive fresh prototype identities for this build. For public-only accounts, `--public-tag` selects a 64-byte tag encoded as 128 hex digits. The default tag is zero. Use the same tag for derivation, payments, staking and `--dev-validator-public-tag` on validator restart. Keep nondefault tags with your backup. A public tag and a receiving address are mutually exclusive.
 
@@ -39,7 +39,7 @@ Use the same network and vote literal throughout. Every validator should check t
 node=http://127.0.0.1:3030
 switch() { snarkos developer proof-switch "$@" --network 1 --noupdater; }
 switch status --endpoint "$node"
-payload=$(switch payload --action disable --expires-in 300 --endpoint "$node")
+payload=$(switch payload --action disable --expires-in 300 --endpoint "$node" | sed -n '2s/^ *//p')
 switch sign --payload "$payload" --scheme ml-dsa-65 --private-key-file validator.key >> votes.txt
 # Collect the remaining validators' signatures over the same payload.
 switch tally --payload "$payload" --signatures votes.txt --endpoint "$node"
@@ -47,7 +47,7 @@ switch submit --payload "$payload" --signatures votes.txt --endpoint "$node" \
   --scheme p521 --private-key-file payer.key --broadcast --wait
 ```
 
-The tally counts each current validator once and reports invalid entries. Submission selects up to 64 verified signers by stake and requires quorum. The payer can be a separate funded account. A passing disable freezes Varuna proofs and deployments from the next block. Proof-less payments, staking and voting remain available. Nodes decline proved transactions at REST and gossip admission while proofs are disabled. To re-enable proofs, create a fresh payload with `--action enable` and gather fresh signatures into a new file. For a deployment-only vote, use `snarkos developer deployment-freeze payload --action freeze --duration 28800` or `--action thaw`. Use the literal from that output with `deployment-freeze sign`, `tally` and `submit`. From the first V25 candidate, submit with a payer key file and a public fee. Earlier submissions use the ARC-48 execution. The deployment control has a separate nonce. A new freeze starts 60 blocks after approval and ends after the chosen duration of 61 through 201,600 blocks from approval.
+The tally counts each current validator once and reports invalid entries. Submission selects up to 64 verified signers by stake and requires quorum. The payer can be a separate funded account. A passing disable freezes Varuna proofs and deployments from the next block. Proof-less payments, staking and voting remain available. Nodes decline proved transactions at REST and gossip admission while proofs are disabled. To re-enable proofs, create a fresh payload with `--action enable` and gather fresh signatures into a new file. For a deployment-only vote, use `snarkos developer deployment-freeze payload --action freeze --duration 28800` or `--action thaw`. Use the literal from that output with `deployment-freeze sign`, `tally` and `submit`. From the first V25 candidate, submit with a public fee. A legacy payer can use a key file, a private key or a dev key. Short identities use a key file and the matching scheme. Set `--transaction-expires-in` to at least two blocks. The default is 300 blocks and the payload expiry caps it. Earlier submissions use the ARC-48 execution. The deployment control has a separate nonce. A new freeze starts 60 blocks after approval and ends after the chosen duration of 61 through 201,600 blocks from approval.
 
 Legacy voters sign the fields of the typed literal. A short identity signs the function tag (12) and the little-endian vote bytes (16 for the proof switch or 20 for the deployment freeze) under `Aleo_Sig_VoteMsg`. Regenerate identity signatures collected with the field-based prototype. The fee payer signs the complete body, including the count and signatures.
 
@@ -66,8 +66,7 @@ The test funds each successor separately to keep quorum during the overlap. It w
 * [3. Run an Aleo Node](#3-run-an-aleo-node)
   * [3.1 Run an Aleo Client](#31-run-an-aleo-client)
   * [3.2 Run an Aleo Validator](#32-run-an-aleo-validator)
-  * [3.3 Run an Aleo Prover](#33-run-an-aleo-prover)
-  * [3.4 Prune Old Authority Data](#34-prune-old-authority-data)
+  * [3.3 Prune Old Authority Data](#33-prune-old-authority-data)
 * [4. FAQs](#4-faqs)
 * [5. Command Line Interface](#5-command-line-interface)
 * [6. Development Guide](#6-development-guide)
@@ -96,8 +95,7 @@ The following snarkOS node types exist in the Aleo network:
  - **Validator**: Validator nodes participate in consensus and must be started with an account that is bonded into the committee.
  - **Client**: Clients do not participate in consensus but maintain a ledger. They are capable of providing information about the network as well as accepting solutions and transactions and communicating them to their peers. All clients run the same software, however, for the purposes of configuration management, this document defines two types of clients:
     - Core Client: Client node connected directly to a validator node.
-    - Outer Client: Client node connected only to other clients or prover nodes.
- - **Prover**: Prover nodes are dedicated to solving the Aleo puzzle. They do not participate in consensus or maintain a copy of the ledger.
+    - Outer Client: Client node connected only to other clients.
 
 ### 2.2 Requirements
 
@@ -117,8 +115,6 @@ The following are the requirements to run an Aleo node:
  - **Network**: Symmetric, commercial, always-on
     - Clients: 250Mbps of upload **and** download bandwidth
     - Validators: 500Mbps of upload **and** download bandwidth
-
-No explicit recommendations are made for proving nodes as proving hardware may be highly variable. If interested in running Aleo Provers nodes, please refer to resources published by the Aleo community.
 
 ### 2.3 Installation
 
@@ -151,13 +147,13 @@ Lastly, install `snarkOS`:
 cargo install --locked --path .
 ```
 
-#### Optional: CUDA Acceleration for Provers
+#### Optional: CUDA Acceleration
 
-> This CUDA build is optional. The current snarkOS puzzle does not leverage CUDA acceleration—it is a leftover from a previous event, although CUDA may become relevant again with ARC-43.
+> This CUDA build is optional.
 >
 > The CUDA feature is considered unstable and experimental; expect breaking changes.
 
-For prover operators who want to experiment with GPU support:
+To experiment with GPU support:
 ```
 cargo install --locked --path . --features cuda
 ```
@@ -291,36 +287,7 @@ If you run a validator, start it with `--metrics`, and alert when `snarkos_conse
 
 A validator that exits with this error needs an upgrade, not a restart. It writes the requirement to `required-consensus-upgrade` in its node data directory, and a restart with the same build exits again. An upgraded build removes the file.
 
-## 3.3 Run an Aleo Prover
-
-Start by following the instructions in the [Build Guide](#2-build-guide).
-
-Next, generate an Aleo account address:
-```
-snarkos account new
-```
-This will output a new Aleo account in the terminal.
-
-**Please remember to save the account private key and view key.** The following is an example output:
-```
- Attention - Remember to store this account private key and view key.
-
-  Private Key  APrivateKey1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  <-- Save Me And Use In The Next Step
-     View Key  AViewKey1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  <-- Save Me
-      Address  aleo1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx  <-- Save Me
-```
-
-Next, to start a proving node, from the `snarkOS` directory, run:
-```
-./scripts/run-prover.sh
-```
-When prompted, enter your Aleo private key:
-```
-Enter the Aleo Prover account private key:
-APrivateKey1xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
-```
-
-## 3.4 Prune Old Authority Data
+## 3.3 Prune Old Authority Data
 
 Start a client or validator with `--prune-authority-data` to keep the authority data (the certificates) of
 only the last 500,000 blocks, about two weeks. Older blocks keep their headers and transactions.
@@ -344,12 +311,12 @@ restore a ledger snapshot.
 
 - Ensure your machine has Rust installed, with at least [this version](rust-toolchain). Instructions to [install Rust can be found here.](https://www.rust-lang.org/tools/install)
 - If large errors appear during compilation, try running `cargo clean`.
-- Ensure `snarkOS` is started using `./scripts/run-client.sh` or `./scripts/run-prover.sh`.
+- Ensure `snarkOS` is started using `./scripts/run-client.sh`.
 
 ### 2. My node is unable to connect to peers on the network.
 
 - Ensure ports `4130/tcp` and `3030/tcp` are open on your router and OS firewall.
-- Ensure `snarkOS` is started using `./scripts/run-client.sh` or `./scripts/run-prover.sh`.
+- Ensure `snarkOS` is started using `./scripts/run-client.sh`.
 
 ### 3. I can't generate a new address ### 
 
@@ -409,9 +376,6 @@ The following are the options for the `snarkos start` command:
           Specify the network ID of this node [options: 0 = mainnet, 1 = testnet]
           
           [default: 0]
-
-      --prover
-          Start the node as a prover
 
       --client
           Start the node as a client (default).
@@ -573,7 +537,7 @@ In the fourth terminal, start the fourth validator by running:
 cargo run --release -- start --nodisplay --dev 3 --validator
 ```
 
-From here, this procedure can be used to further start-up provers and clients.
+From here, this procedure can be used to further start-up clients.
 
 ### 6.2 Operations
 
@@ -582,7 +546,6 @@ It is important to initialize the nodes starting from `0` and incrementing by `1
 The following is a list of options to initialize a node (replace `<NODE_ID>` with a number starting from `0`):
 ```
 cargo run --release -- start --nodisplay --dev <NODE_ID> --validator
-cargo run --release -- start --nodisplay --dev <NODE_ID> --prover
 cargo run --release -- start --nodisplay --dev <NODE_ID> --client
 cargo run --release -- start --nodisplay --dev <NODE_ID>
 ```
@@ -690,7 +653,7 @@ cargo run --release -- clean --dev <NODE_ID>
   Enabled by default. Adds the `--metrics` flag and the metrics exporter. It carries the validator
   telemetry described in [Validator Telemetry Metrics](#321-validator-telemetry-metrics).
 * **cuda** -
-  Allows some operations to run on the (NVidia) GPU, instead of on the CPU. See [CUDA acceleration for provers](#optional-cuda-acceleration-for-provers) for install tips and current puzzle status.
+  Allows some operations to run on the (NVidia) GPU, instead of on the CPU. See [CUDA acceleration](#optional-cuda-acceleration) for install tips.
 * **dev-network** -
   Builds a node for a local development network and allows the `--dev` flag. Never enable it to join
   a public network, including testnet. The feature's comment in `cli/Cargo.toml` says what it changes.

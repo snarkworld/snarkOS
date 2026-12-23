@@ -1,6 +1,6 @@
 [package]
 name = "snarkos-node"
-version = "5.1.0"
+version = "5.1.1"
 authors = [ "The Aleo Team <hello@aleo.org>" ]
 description = "A node for a decentralized operating system"
 homepage = "https://aleo.org"
@@ -64,9 +64,6 @@ workspace = true
 features = [ "sink" ]
 
 [dependencies.lru]
-workspace = true
-
-[dependencies.num_cpus]
 workspace = true
 
 [dependencies.rand]

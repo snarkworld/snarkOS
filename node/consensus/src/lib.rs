@@ -461,6 +461,10 @@ impl<N: Network> Consensus<N> {
     /// Adds the given unconfirmed solution to the memory pool, which will then eventually be passed
     /// to the BFT layer for inclusion in a batch.
     pub async fn add_unconfirmed_solution(&self, solution: Solution<N>) -> Result<()> {
+        // From the solution cutoff before V25, which retires the prover puzzle, solutions are not accepted.
+        if self.ledger.is_solution_cutoff_reached() {
+            bail!("Solution '{}' is past the solution cutoff before {}", fmt_id(solution.id()), ConsensusVersion::V25);
+        }
         // Calculate the transmission checksum.
         let checksum = Data::<Solution<N>>::Buffer(solution.to_bytes_le()?.into()).to_checksum::<N>()?;
         // Queue the unconfirmed solution.
@@ -504,6 +508,11 @@ impl<N: Network> Consensus<N> {
     /// Processes unconfirmed solutions in the mempool, and passes them to the BFT layer
     /// (if sufficient space is available).
     async fn process_unconfirmed_solutions(&self) -> Result<()> {
+        // From the solution cutoff before V25, which retires the prover puzzle, discard the queued solutions.
+        if self.ledger.is_solution_cutoff_reached() {
+            self.solutions_queue.lock().clear();
+            return Ok(());
+        }
         // If the memory pool of this node is full, return early.
         let num_unconfirmed_solutions = self.num_unconfirmed_solutions();
         let num_unconfirmed_transmissions = self.num_unconfirmed_transmissions();
@@ -1696,6 +1705,7 @@ mod tests {
         sample_deployment_transaction,
         sample_execution_transaction,
         sample_execution_transaction_with_priority_fee,
+        sample_freeze_vote_message,
         sample_staking_calls,
         sample_vote_committee,
         sample_vote_message,
@@ -1730,7 +1740,13 @@ mod tests {
             },
         },
         prelude::{MainnetV0, TestRng, Uniform},
-        synthesizer::process::aleo_protocol_controls::{FreezeWindow, ProofSwitchVote},
+        synthesizer::process::aleo_protocol_controls::{
+            DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION,
+            FREEZE_DELAY,
+            FreezeVote,
+            FreezeWindow,
+            ProofSwitchVote,
+        },
     };
     use std::{collections::HashSet, fmt::Debug, hash::Hash, net::Ipv4Addr, time::Duration};
     use tokio::sync::{mpsc, oneshot};
@@ -2072,7 +2088,7 @@ mod tests {
         ledger.set_consensus_version(ConsensusVersion::V24);
         let refused = sample_proofless_execution_transaction(&mut rng);
         let error = consensus.admit_unconfirmed_transaction(refused.clone(), noop()).await.unwrap_err();
-        assert!(error.to_string().contains("Proof-less transactions are inactive at V24"), "{error}");
+        assert!(error.to_string().contains("Proof-less executions are inactive at V24"), "{error}");
         assert!(!consensus.contains_transaction(&refused.id()));
 
         ledger.set_consensus_version(ConsensusVersion::V25);
@@ -2105,7 +2121,7 @@ mod tests {
         let consensus = sample_consensus_at(ledger, None, &mut rng).await;
 
         let error = consensus.admit_unconfirmed_transaction(proofless.clone(), noop()).await.unwrap_err();
-        assert!(error.to_string().contains("Signed intents are inactive at height 1"), "{error}");
+        assert!(error.to_string().contains("Proof-less executions are inactive at height 1"), "{error}");
         assert!(!consensus.contains_transaction(&proofless.id()));
     }
 
@@ -2114,7 +2130,7 @@ mod tests {
     async fn a_proofless_execution_is_held_back_until_its_state_root_is_known() {
         let mut rng = TestRng::default();
         let waiting = sample_proofless_execution_transaction(&mut rng);
-        let state_root = waiting.intent().unwrap().body.state_root;
+        let state_root = waiting.proofless_execution().unwrap().body.header.state_root;
         let ledger =
             Arc::new(MockLedgerService::new(sample_committee(&mut rng)).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -2659,7 +2675,7 @@ mod tests {
         let execution_state_root = Field::<CurrentNetwork>::rand(&mut rng).into();
         let held_back_execution = with_state_root(sample_execution_transaction(&mut rng), execution_state_root);
         let held_back_transfer = sample_proofless_execution_transaction(&mut rng);
-        let transfer_state_root = held_back_transfer.intent().unwrap().body.state_root;
+        let transfer_state_root = held_back_transfer.proofless_execution().unwrap().body.header.state_root;
         let transfer_size = held_back_transfer.to_bytes_le().unwrap().len();
         let ledger = Arc::new(
             MockLedgerService::new(sample_committee(&mut rng))
@@ -2701,7 +2717,9 @@ mod tests {
         assert!(proofless().all(|transaction| is_seen(&consensus, &transaction.id())));
         // The proof-less executions leave the queue in the order they had: by priority fee, then by arrival.
         let mut expected = transfers.clone();
-        expected.sort_by_key(|proofless| std::cmp::Reverse(proofless.intent().unwrap().body.priority_fee));
+        expected.sort_by_key(|proofless| {
+            std::cmp::Reverse(proofless.proofless_execution().unwrap().body.header.priority_fee)
+        });
         let popped = consensus.transactions_queue.write().pop_interval(usize::MAX, usize::MAX);
         assert_eq!(
             popped.iter().map(|queued| queued.transaction.id()).collect_vec(),
@@ -2755,7 +2773,7 @@ mod tests {
         let execution = sample_execution_transaction(&mut rng);
         let execution_state_root = execution.fee_transition().unwrap().global_state_root();
         let proofless = sample_proofless_execution_transaction(&mut rng);
-        let transfer_state_root = proofless.intent().unwrap().body.state_root;
+        let transfer_state_root = proofless.proofless_execution().unwrap().body.header.state_root;
         let ledger = Arc::new(
             MockLedgerService::new(sample_committee(&mut rng))
                 .with_unknown_state_roots([execution_state_root, transfer_state_root]),
@@ -2834,13 +2852,14 @@ mod tests {
     }
 
     /// A full queue of transactions with higher priority fees neither refuses nor evicts a vote that
-    /// passes and pays no priority fee. The vote is sent first.
+    /// passes and pays no priority fee. The vote is sent first. A proof switch vote and a deployment freeze vote
+    /// are held side by side, though their messages agree on every member that both have.
     #[tokio::test]
     async fn a_passing_vote_is_neither_refused_nor_evicted_and_is_sent_first() {
         let mut rng = TestRng::default();
         let ledger = Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
-        let (first_message, second_message) = (sample_vote_message(0), sample_vote_message(1));
+        let (first_message, second_message) = (sample_vote_message(0), sample_freeze_vote_message());
         let first_vote = sample_vote_transaction(&mut rng, first_message, 0);
         let second_vote = sample_vote_transaction(&mut rng, second_message, 0);
         ledger.set_vote_passes(first_message, true);
@@ -3022,77 +3041,93 @@ mod tests {
 
     #[tokio::test]
     async fn freeze_and_switch_votes_are_held_independently_while_proofs_are_disabled() {
-        use snarkvm::ledger::block::{ACTION_FREEZE, FreezeVote};
         let mut rng = TestRng::fixed(53);
         let ledger = Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
         ledger.set_proof_switch(Some(DISABLED));
         let enable = ProofSwitchVote { action: ProofSwitchVote::ACTION_ENABLE, ..sample_vote_message(0) };
-        let freeze = FreezeVote {
-            network_id: CurrentNetwork::ID,
-            action: ACTION_FREEZE,
-            duration: 61,
-            nonce: 0,
-            expires: enable.expires,
-        };
-        for message in [ProtocolVoteMessage::from(enable), freeze.into()] {
+        let messages = [ProtocolVoteMessage::from(enable), sample_freeze_vote_message().into()];
+        let mut ids = Vec::with_capacity(messages.len());
+        for message in messages {
             ledger.set_vote_passes(message, true);
             let vote = sample_vote_transaction(&mut rng, message, 0);
+            ids.push(vote.id());
             assert!(consensus.admit_unconfirmed_transaction(vote, noop()).await.unwrap());
-            assert!(consensus.transactions_queue.read().holds_vote(&message));
         }
-        assert_eq!(consensus.transactions_queue.read().num_votes(), 2);
+        consensus.drop_refused_transactions();
+        {
+            let queue = consensus.transactions_queue.read();
+            assert_eq!(queue.num_votes(), messages.len());
+            assert!(messages.iter().all(|message| queue.holds_vote(message)));
+        }
         let sent = consensus.take_interval(0).await.unwrap();
-        assert_eq!(sent.len(), 2);
-        assert!(sent.iter().all(|q| q.transaction.is_builtin()));
+        assert_eq!(sent.len(), ids.len());
+        assert!(ids.iter().all(|id| sent.iter().any(|queued| queued.transaction.id() == *id)));
     }
 
-    /// Before `PROOF_SWITCH_CONSENSUS_VERSION` (`V25`), which is also the version of the proof-less executions, a vote
-    /// has no exemption and its check refuses it, as it refuses a proof-less transfer. From `V25`, the transfer is
-    /// admitted, and the vote is admitted, held and sent first. The mock ledger applies the versions of the VM.
+    /// Before `PROOF_SWITCH_CONSENSUS_VERSION` (`V25`), which is also the version of the proof-less executions and of
+    /// the deployment freeze vote in a built-in transaction, a vote has no exemption and its check refuses it, as it
+    /// refuses a proof-less transfer. From `V25`, the transfer is admitted, and the vote is admitted, held and sent
+    /// first. This holds for a proof switch vote and for a deployment freeze vote, which the memory pool holds side
+    /// by side. The mock ledger applies the versions of the VM.
     #[tokio::test]
     async fn a_vote_is_refused_before_v25_and_admitted_from_v25() {
         assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, ConsensusVersion::V25);
         assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, PROOFLESS_EXECUTION_CONSENSUS_VERSION);
+        assert_eq!(PROOF_SWITCH_CONSENSUS_VERSION, DEPLOYMENT_FREEZE_VOTE_CONSENSUS_VERSION);
         let mut rng = TestRng::default();
         let ledger = Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
-        let message = sample_vote_message(0);
-        ledger.set_vote_passes(message, true);
+        let messages = [ProtocolVoteMessage::from(sample_vote_message(0)), sample_freeze_vote_message().into()];
+        for message in messages {
+            ledger.set_vote_passes(message, true);
+        }
         ledger.set_consensus_version(ConsensusVersion::V24);
 
-        // A full queue refuses the vote before its check, as any proof-less execution without a priority fee.
-        let vote = sample_vote_transaction(&mut rng, message, 0);
-        assert!(consensus.check_vote(vote.clone(), Via::Gossip).await.unwrap().1.exempt.is_none());
+        // A full queue refuses each vote before its check, as any proof-less execution without a priority fee.
+        let votes = messages.map(|message| sample_vote_transaction(&mut rng, message, 0));
+        for vote in &votes {
+            assert!(consensus.check_vote(vote.clone(), Via::Gossip).await.unwrap().1.exempt.is_none());
+        }
         fill_executions_queue(&consensus, 10, &mut rng).await;
         let num_fee_checks = ledger.num_fee_checks();
-        let error = consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap_err();
-        assert!(error.to_string().contains("The memory pool is full"), "{error}");
+        for vote in &votes {
+            let error = consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap_err();
+            assert!(error.to_string().contains("The memory pool is full"), "{error}");
+        }
         assert_eq!(ledger.num_fee_checks(), num_fee_checks);
-        // With room in the queue, the check refuses the vote.
+        // With room in the queue, the check refuses each vote.
         consensus.transactions_queue.write().executions.clear();
-        let error = consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap_err();
-        assert!(error.to_string().contains("Proof-less transactions are inactive at V24"), "{error}");
-        assert!(!consensus.contains_transaction(&vote.id()));
-        assert!(!consensus.transactions_queue.read().holds_vote(&message.into()));
+        for (vote, message) in votes.iter().zip_eq(&messages) {
+            let error = consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap_err();
+            assert!(error.to_string().contains("Built-in 'protocol_vote' transactions are inactive at V24"), "{error}");
+            assert!(!consensus.contains_transaction(&vote.id()));
+            assert!(!consensus.transactions_queue.read().holds_vote(message));
+        }
         // A proof-less transfer is refused at the same version.
         let error =
             consensus.admit_unconfirmed_transaction(sample_proofless_execution_transaction(&mut rng), noop()).await;
-        assert!(error.unwrap_err().to_string().contains("Proof-less transactions are inactive at V24"));
+        assert!(error.unwrap_err().to_string().contains("Proof-less executions are inactive at V24"));
 
-        // From `V25`, a proof-less transfer and the vote are admitted.
+        // From `V25`, a proof-less transfer and the votes are admitted.
         ledger.set_consensus_version(ConsensusVersion::V25);
         let transfer = sample_proofless_execution_transaction(&mut rng);
         assert!(consensus.admit_unconfirmed_transaction(transfer.clone(), noop()).await.unwrap());
-        let vote = sample_vote_transaction(&mut rng, message, 0);
-        // The check of the vote holds nothing.
-        let exempt = consensus.check_vote(vote.clone(), Via::Gossip).await.unwrap().1.exempt;
-        assert_eq!(exempt, Some((message.into(), ledger.latest_block_hash())));
-        assert!(!consensus.transactions_queue.read().holds_vote(&message.into()));
-        assert!(consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap());
-        assert!(consensus.transactions_queue.read().holds_vote(&message.into()));
+        let votes = messages.map(|message| sample_vote_transaction(&mut rng, message, 0));
+        for (vote, message) in votes.iter().zip_eq(&messages) {
+            // The check of the vote holds nothing.
+            let exempt = consensus.check_vote(vote.clone(), Via::Gossip).await.unwrap().1.exempt;
+            assert_eq!(exempt, Some((*message, ledger.latest_block_hash())));
+            assert!(!consensus.transactions_queue.read().holds_vote(message));
+            assert!(consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap());
+            assert!(consensus.transactions_queue.read().holds_vote(message));
+        }
         let sending = consensus.take_interval(0).await.unwrap();
-        assert_eq!(sending.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![vote.id(), transfer.id()]);
+        assert_eq!(sending.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![
+            votes[0].id(),
+            votes[1].id(),
+            transfer.id()
+        ]);
     }
 
     /// Of the transactions that carry one passing vote and are admitted at once, `MAX_PARALLEL_VOTE_TALLIES` take
@@ -3293,17 +3328,20 @@ mod tests {
     /// A passing vote whose global state root this node does not know is held back, even while the hold-back is
     /// full, and its fee is not checked. Once this node knows the root, the fee of the vote is checked, and the
     /// vote is sent first, even while the BFT workers are full, and without waiting for a block. On the block of
-    /// its admission, the vote is not tallied again.
+    /// its admission, the vote is not tallied again. This holds for a proof switch vote and for a deployment freeze
+    /// vote, which are held back side by side.
     #[tokio::test]
     async fn a_held_back_passing_vote_is_sent_once_its_root_is_known_while_the_workers_are_full() {
         let mut rng = TestRng::default();
-        let message = sample_vote_message(0);
-        let vote = sample_vote_transaction(&mut rng, message, 0);
-        let state_root = vote.builtin().unwrap().body.state_root;
+        let messages = [ProtocolVoteMessage::from(sample_vote_message(0)), sample_freeze_vote_message().into()];
+        let votes = messages.map(|message| sample_vote_transaction(&mut rng, message, 0));
+        let state_roots = votes.each_ref().map(|vote| vote.builtin().unwrap().body.header.state_root);
         let ledger =
-            Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()).with_unknown_state_roots([state_root]));
+            Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()).with_unknown_state_roots(state_roots));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
-        ledger.set_vote_passes(message, true);
+        for message in messages {
+            ledger.set_vote_passes(message, true);
+        }
         // The hash of the latest block is then not the default hash.
         ledger.advance_height();
         fill_executions_queue(&consensus, 10, &mut rng).await;
@@ -3311,17 +3349,24 @@ mod tests {
         let full = Primary::<CurrentNetwork>::MAX_TRANSMISSIONS_TOLERANCE;
 
         let num_fee_checks = ledger.num_fee_checks();
-        assert!(!consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap());
-        assert!(is_seen(&consensus, &vote.id()));
+        for vote in &votes {
+            assert!(!consensus.admit_unconfirmed_transaction(vote.clone(), noop()).await.unwrap());
+            assert!(is_seen(&consensus, &vote.id()));
+        }
         assert!(consensus.take_interval(full).await.unwrap().is_empty());
         assert_eq!(ledger.num_fee_checks(), num_fee_checks);
-        ledger.learn_state_root(&state_root);
+        for state_root in &state_roots {
+            ledger.learn_state_root(state_root);
+        }
         let sending = consensus.take_interval(full).await.unwrap();
-        assert_eq!(sending.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![vote.id()]);
-        assert!(is_seen(&consensus, &vote.id()));
-        assert_eq!(ledger.num_fee_checks(), num_fee_checks + 1);
-        // The vote is tallied when it is admitted only.
-        assert_eq!(ledger.vote_tally_threads().len(), 1);
+        assert_eq!(sending.iter().map(|queued| queued.transaction.id()).collect_vec(), vec![
+            votes[0].id(),
+            votes[1].id()
+        ]);
+        assert!(votes.iter().all(|vote| is_seen(&consensus, &vote.id())));
+        assert_eq!(ledger.num_fee_checks(), num_fee_checks + votes.len());
+        // Each vote is tallied when it is admitted only.
+        assert_eq!(ledger.vote_tally_threads().len(), votes.len());
     }
 
     /// While a passing vote waits for its global state root, a copy whose root is also unknown is not tallied and
@@ -3333,7 +3378,7 @@ mod tests {
         let mut rng = TestRng::default();
         let message = sample_vote_message(0);
         let [vote, copy, known] = std::array::from_fn(|_| sample_vote_transaction(&mut rng, message, 0));
-        let state_roots = [&vote, &copy].map(|vote| vote.builtin().unwrap().body.state_root);
+        let state_roots = [&vote, &copy].map(|vote| vote.builtin().unwrap().body.header.state_root);
         let ledger =
             Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()).with_unknown_state_roots(state_roots));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -3374,7 +3419,7 @@ mod tests {
         let mut rng = TestRng::default();
         let message = sample_vote_message(0);
         let [vote, copy] = std::array::from_fn(|_| sample_vote_transaction(&mut rng, message, 0));
-        let state_roots = [&vote, &copy].map(|vote| vote.builtin().unwrap().body.state_root);
+        let state_roots = [&vote, &copy].map(|vote| vote.builtin().unwrap().body.header.state_root);
         let ledger =
             Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()).with_unknown_state_roots(state_roots));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;
@@ -3417,8 +3462,9 @@ mod tests {
 
     /// A vote that cannot pass in the next block, whatever its entries, is refused before its signers are looked at:
     /// this node reads no committee for it, gives it no tally slot, and verifies none of its signatures. Such are a
-    /// vote on a nonce that a passing vote used, an expired vote, an enable while proofs are enabled, and a disable
-    /// while they are disabled. A full queue refuses each as any proof-less execution without a priority fee.
+    /// vote on a nonce that a passing vote used, an expired vote, an enable while proofs are enabled, a disable
+    /// while they are disabled, and a freeze with a duration that is not valid. A full queue refuses each as any
+    /// proof-less execution without a priority fee.
     #[tokio::test]
     async fn a_vote_that_cannot_pass_is_refused_before_its_signatures_are_verified() {
         let mut rng = TestRng::default();
@@ -3427,16 +3473,29 @@ mod tests {
         let message = sample_vote_message(0);
         let expired = ProofSwitchVote { expires: ledger.latest_block_height() + 1, ..message };
         let enable = ProofSwitchVote { action: ProofSwitchVote::ACTION_ENABLE, ..message };
+        let freeze = sample_freeze_vote_message();
+        let expired_freeze = FreezeVote { expires: ledger.latest_block_height() + 1, ..freeze };
+        let short_freeze = FreezeVote { duration: FREEZE_DELAY, ..freeze };
+        // Each case is a message, signed by every member, with the committed nonce of its control and the switch
+        // window it meets.
+        let cases: [(ProtocolVoteMessage, u64, Option<FreezeWindow>); 7] = [
+            (message.into(), 1, None),
+            (expired.into(), 0, None),
+            (enable.into(), 0, None),
+            (message.into(), 0, Some(DISABLED)),
+            (freeze.into(), 1, None),
+            (expired_freeze.into(), 0, None),
+            (short_freeze.into(), 0, None),
+        ];
         // The tally of the mock passes each of them: only the check of the message against the state refuses them.
-        for message in [message, expired, enable] {
+        for (message, ..) in cases {
             ledger.set_vote_passes(message, true);
         }
         fill_executions_queue(&consensus, 10, &mut rng).await;
 
-        // Each case is a message, signed by every member, with the committed nonce and switch window it meets.
-        let cases = [(message, 1, None), (expired, 0, None), (enable, 0, None), (message, 0, Some(DISABLED))];
         for (message, nonce, window) in cases {
             ledger.set_proof_switch_nonce(nonce);
+            ledger.set_deployment_freeze_nonce(nonce);
             ledger.set_proof_switch(window);
             let num_committee_reads = ledger.num_committee_reads();
             let vote = sample_vote_transaction(&mut rng, message, 0);
@@ -3447,20 +3506,23 @@ mod tests {
         assert!(ledger.vote_tally_threads().is_empty());
         assert_eq!(consensus.transactions_queue.read().num_votes(), 0);
 
-        // On the committed nonce, a disable while proofs are enabled is tallied and held.
+        // On the committed nonce, a disable while proofs are enabled is tallied and held, and so is a freeze.
         ledger.set_proof_switch_nonce(0);
+        ledger.set_deployment_freeze_nonce(0);
         ledger.set_proof_switch(None);
-        let vote = sample_vote_transaction(&mut rng, message, 0);
-        assert!(consensus.admit_unconfirmed_transaction(vote, noop()).await.unwrap());
-        assert!(consensus.transactions_queue.read().holds_vote(&message.into()));
-        assert_eq!(ledger.vote_tally_threads().len(), 1);
+        for (tallies, message) in [(1, ProtocolVoteMessage::from(message)), (2, freeze.into())] {
+            let vote = sample_vote_transaction(&mut rng, message, 0);
+            assert!(consensus.admit_unconfirmed_transaction(vote, noop()).await.unwrap());
+            assert!(consensus.transactions_queue.read().holds_vote(&message));
+            assert_eq!(ledger.vote_tally_threads().len(), tallies);
+        }
     }
 
     /// Returns the built-in transaction with its body changed after it was signed, so that its signature does not
-    /// verify. The VM checks the outer authorization independently of the validator vote.
+    /// verify. A transaction read from bytes or from JSON cannot be such: its signature is verified when it is read.
     fn with_forged_signature(transaction: Transaction<CurrentNetwork>) -> Transaction<CurrentNetwork> {
         let Transaction::Builtin(id, mut signed) = transaction else { unreachable!("the sample is a built-in") };
-        signed.body.salt[0] ^= 1;
+        signed.body.header.salt[0] ^= 1;
         assert!(signed.verify().is_err());
         Transaction::Builtin(id, signed)
     }
@@ -3538,7 +3600,7 @@ mod tests {
         let mut rng = TestRng::default();
         let message = sample_vote_message(0);
         let [unfunded, copy] = std::array::from_fn(|_| sample_vote_transaction(&mut rng, message, 0));
-        let state_roots = [&unfunded, &copy].map(|vote| vote.builtin().unwrap().body.state_root);
+        let state_roots = [&unfunded, &copy].map(|vote| vote.builtin().unwrap().body.header.state_root);
         let ledger = Arc::new(
             MockLedgerService::new(sample_vote_committee().0.clone())
                 .with_unknown_state_roots(state_roots)
@@ -3579,7 +3641,7 @@ mod tests {
         let mut rng = TestRng::default();
         let messages = [0, 1, 2].map(sample_vote_message);
         let [first, second, waiting] = messages.map(|message| sample_vote_transaction(&mut rng, message, 0));
-        let state_root = waiting.builtin().unwrap().body.state_root;
+        let state_root = waiting.builtin().unwrap().body.header.state_root;
         let ledger =
             Arc::new(MockLedgerService::new(sample_vote_committee().0.clone()).with_unknown_state_roots([state_root]));
         let consensus = sample_consensus(ledger.clone(), &mut rng).await;

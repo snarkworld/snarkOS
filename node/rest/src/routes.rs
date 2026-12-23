@@ -16,13 +16,9 @@
 use super::*;
 use snarkos_node_consensus::TransactionAdmission;
 use snarkos_node_network::PeerPoolHandling;
-use snarkos_node_router::messages::UnconfirmedSolution;
 use snarkos_node_sync::BftSyncMode;
 use snarkvm::{
-    ledger::{
-        puzzle::Solution,
-        store::{aleo_ledger_dir, min_authority_retention_blocks, oldest_retained_authority_height},
-    },
+    ledger::store::{aleo_ledger_dir, min_authority_retention_blocks, oldest_retained_authority_height},
     prelude::{
         Address,
         ConsensusVersion,
@@ -353,12 +349,6 @@ impl<N: Network> axum::response::IntoResponse for BroadcastResponse<N> {
 #[derive(Copy, Clone, Deserialize, Serialize)]
 pub(crate) struct CheckTransaction {
     check_transaction: Option<bool>,
-}
-
-/// The query object for `solution_broadcast`.
-#[derive(Copy, Clone, Deserialize, Serialize)]
-pub(crate) struct CheckSolution {
-    check_solution: Option<bool>,
 }
 
 /// The query object for `get_state_paths_for_commitments`.
@@ -1700,7 +1690,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
 
         // A transaction in the ledger cannot be verified again, since its inputs are spent, so
         // answer from the ledger first.
-        let is_proofless = tx.is_proofless();
+        let is_proofless = tx.is_proofless_execution() || tx.is_builtin();
         if let Some(admission) = rest.transaction_in_ledger(&tx_id, is_proofless)? {
             return Ok(admission);
         }
@@ -1730,7 +1720,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         check_transaction: bool,
         queued: QueuedVerification,
     ) -> Result<BroadcastResponse<N>, RestError> {
-        let is_proofless = tx.is_proofless();
+        let is_proofless = tx.is_proofless_execution() || tx.is_builtin();
         // Wait a little for a global state root this node does not know yet; the check fails without it.
         let knows_state_roots = || -> anyhow::Result<bool> {
             for root in tx.global_state_roots() {
@@ -1893,7 +1883,13 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         }
         let block_store = self.ledger.vm().block_store();
         let is_in_index = block_store.contains_rejected_or_aborted_transaction_id(tx_id)?;
-        if is_rejected_or_aborted(is_in_index, is_proofless, || block_store.get_confirmed_transaction(tx_id))? {
+        if is_rejected_or_aborted(is_in_index, is_proofless, || {
+            // Looking up an abort through the block store returns an error. Only a confirmed ID has a stored transaction.
+            if !block_store.transaction_store().contains_transaction_id(tx_id)? {
+                return Ok(None);
+            }
+            block_store.get_confirmed_transaction(tx_id)
+        })? {
             let block_hash = block_store
                 .find_block_hash(tx_id)?
                 .ok_or_else(|| anyhow!("The block of transaction '{tx_id}' is missing"))?;
@@ -1915,114 +1911,19 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     }
 
     /// POST /<network>/solution/broadcast
-    /// POST /<network>/solution/broadcast?check_solution={true}
+    /// GET /<network>/solution/limits/{prover_address}
     ///
-    /// Solution Broadcast Flow
+    /// Returns `410 Gone`. `ConsensusVersion::V25` retires the prover puzzle, and a release that
+    /// supports it retires these routes at once, at every height: checking a solution costs the node
+    /// a full puzzle attempt, which makes the broadcast route a way to exhaust it. Until the solution
+    /// cutoff before V25, solutions still reach validators over the peer network.
     ///
-    /// /solution/broadcast
-    ///         |
-    ///    +----+---------------------------+
-    ///    |                               |
-    ///    v                               v
-    /// Without Query Params        With Query Param
-    ///                                check_solution=true
-    ///    |                               |
-    ///    +---------+                     +---------+
-    ///    |         |                     |         |
-    ///    v         v                     v         v
-    /// Synced   Not Synced            Synced   Not Synced
-    ///    |         |                     |         |
-    ///    v         v                     v         v
-    ///   200       200        check_solution        check_solution
-    ///                           +---------+        +---------+
-    ///                           |         |        |         |
-    ///                           v         v        v         v
-    ///                          200       422      203       503
-    pub(crate) async fn solution_broadcast(
-        State(rest): State<Self>,
-        check_solution: Query<CheckSolution>,
-        Json(solution): Json<Solution<N>>,
-    ) -> Result<impl axum::response::IntoResponse, RestError> {
-        // Check if the node is within sync leniency.
-        let is_within_sync_leniency = rest.routing.is_within_sync_leniency();
-        // Determine if we need to check the solution.
-        let check_solution = check_solution.check_solution.unwrap_or(false);
-        // Check if the prover has reached their solution limit.
-        // While snarkVM will ultimately abort any excess solutions for safety, performing this check
-        // here prevents the to-be aborted solutions from propagating through the network.
-        let prover_address = solution.address();
-        if rest.ledger.is_solution_limit_reached(&prover_address, 0) {
-            return Err(RestError::unprocessable_entity(anyhow!(
-                "Invalid solution '{}' - Prover '{prover_address}' has reached their solution limit for the current epoch",
-                fmt_id(solution.id())
-            )));
-        }
-
-        if check_solution {
-            let verification_slot = rest.verification_slots.solutions.acquire().await?;
-
-            // Compute the current epoch hash.
-            let epoch_hash = rest.ledger.latest_epoch_hash()?;
-            // Retrieve the current proof target.
-            let proof_target = rest.ledger.latest_proof_target();
-            // Ensure that the solution is valid for the given epoch.
-            let puzzle = rest.ledger.puzzle().clone();
-            // Verify the solution in a blocking task.
-            let res: Result<(), anyhow::Error> = match tokio::task::spawn_blocking(move || {
-                // Hold the slot until verification finishes, even if the client disconnects.
-                let _verification_slot = verification_slot;
-                let result = puzzle.check_solution(&solution, epoch_hash, proof_target);
-                #[cfg(feature = "metrics")]
-                metrics::record_solution_check("rest", result.is_ok());
-                result
-            })
-            .await
-            {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(err)) => {
-                    return match is_within_sync_leniency {
-                        // The solution failed to verify.
-                        true => Err(RestError::unprocessable_entity(
-                            err.context(format!("Invalid solution '{}'", fmt_id(solution.id()))),
-                        )),
-                        // The node is out of sync and may not be able to properly validate the solution.
-                        false => Err(RestError::service_unavailable(anyhow!(
-                            "Unable to validate solution '{}' (node is syncing)",
-                            fmt_id(solution.id())
-                        ))),
-                    };
-                }
-                Err(err) => {
-                    return Err(RestError::internal_server_error(anyhow!("Tokio error: {err}")));
-                }
-            };
-            // Propagate error if any.
-            res?;
-        }
-
-        // If the consensus module is enabled, add the unconfirmed solution to the memory pool.
-        if let Some(consensus) = rest.consensus {
-            // Add the unconfirmed solution to the memory pool.
-            let _ = consensus.add_unconfirmed_solution(solution).await;
-        }
-
-        let solution_id = solution.id();
-        // Prepare the unconfirmed solution message.
-        let message =
-            Message::UnconfirmedSolution(UnconfirmedSolution { solution_id, solution: Data::Object(solution) });
-
-        // Broadcast the unconfirmed solution message.
-        rest.routing.propagate(message, &[]);
-        #[cfg(feature = "metrics")]
-        metrics::increment_counter_1(metrics::router::UNCONFIRMED_SOLUTIONS_PROPAGATED, "site", "rest");
-
-        // Determine if the node is synced and if the solution was checked.
-        match !is_within_sync_leniency && check_solution {
-            // If the node is not synced and we validated the solution, return a 203.
-            true => Ok((StatusCode::NON_AUTHORITATIVE_INFORMATION, ErasedJson::new(solution_id))),
-            // Otherwise, return a 200.
-            false => Ok((StatusCode::OK, ErasedJson::new(solution_id))),
-        }
+    /// The handler takes no extractor, so that the request is answered without reading its body.
+    pub(crate) async fn solution_routes_gone() -> RestError {
+        RestError::gone(anyhow!(
+            "The solution routes are retired, as the prover puzzle is retired from {}",
+            ConsensusVersion::V25
+        ))
     }
 
     /// POST /{network}/db_backup?path=new_fs_path
@@ -2050,19 +1951,6 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         }
 
         Ok(ret)
-    }
-
-    /// GET /<network>/solution/limits/{prover_address}
-    pub(crate) async fn get_solution_limits_for_prover(
-        State(rest): State<Self>,
-        Path(prover_address): Path<Address<N>>,
-    ) -> Result<ErasedJson, RestError> {
-        Ok(ErasedJson::new(json!({
-            "is_limit_reached": rest.ledger.is_solution_limit_reached(&prover_address, 0),
-            "num_remaining_solutions": rest.ledger.num_remaining_solutions(&prover_address, 0),
-            "latest_epoch_hash": rest.ledger.latest_epoch_hash()?,
-            "blocks_until_next_epoch": N::NUM_BLOCKS_PER_EPOCH.saturating_sub(rest.ledger.latest_height() % N::NUM_BLOCKS_PER_EPOCH),
-        })))
     }
 
     /// POST /{network}/program/{id}/view/{functionName}
@@ -2118,8 +2006,11 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             // Get the current (latest-edition) stack for the program.
             let stack = rest.ledger.vm().process().get_stack(program_id)?;
 
-            // Evaluate the view against the current finalize store.
-            let outputs = stack.evaluate_view(state, rest.ledger.vm().finalize_store(), &view_name, inputs)?;
+            // Evaluate the view against the current finalize store. The view runs on its own, so the total
+            // declared size of the values it stores in registers starts at zero.
+            let stored_bits = Default::default();
+            let outputs =
+                stack.evaluate_view(state, rest.ledger.vm().finalize_store(), &view_name, inputs, &stored_bits)?;
 
             Ok::<_, anyhow::Error>((outputs, height))
         })
@@ -2328,22 +2219,19 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     }
 }
 
-/// Returns `true` if the ledger, which holds the transaction, rejected or aborted it. `is_in_index` is whether the
-/// index of rejected and aborted IDs holds the ID of the transaction. That index holds each aborted transaction, and
-/// the ID of each rejected deployment or execution, whose confirmed transaction is a fee transaction of another ID.
-/// A rejected proof-less execution or built-in keeps its ID, so the index does not hold it: for one of these
-/// (`is_proofless`) that the index does not hold, `read_confirmed` reads its confirmed transaction, which tells. No
-/// other transaction is read.
+/// Classifies an ID already in the ledger. A later abort can put a confirmed ID in the index.
+/// The confirmation determines the outcome in the block returned by `find_block_hash`.
 fn is_rejected_or_aborted<N: Network>(
     is_in_index: bool,
     is_proofless: bool,
     read_confirmed: impl FnOnce() -> anyhow::Result<Option<ConfirmedTransaction<N>>>,
 ) -> anyhow::Result<bool> {
-    if is_in_index || !is_proofless {
-        return Ok(is_in_index);
+    if !is_in_index && !is_proofless {
+        return Ok(false);
     }
     match read_confirmed()? {
         Some(confirmed) => Ok(confirmed.is_rejected()),
+        None if is_in_index => Ok(true),
         None => Err(anyhow!("The confirmed transaction of a proof-less transaction in the ledger is missing")),
     }
 }
@@ -2353,9 +2241,6 @@ mod tests {
     use super::*;
     use snarkvm::prelude::MainnetV0;
 
-    /// A proof-less execution that a block rejected keeps its ID, so the index of rejected and aborted IDs does not
-    /// hold it. Its confirmed transaction tells that it was rejected. The confirmed transaction of a transaction that
-    /// the index holds, or of one that is not a proof-less execution, is not read.
     #[test]
     fn a_rejected_proofless_execution_is_told_from_its_confirmed_transaction() {
         let rng = &mut snarkvm::prelude::TestRng::default();
@@ -2370,13 +2255,27 @@ mod tests {
 
         assert!(is_rejected_or_aborted(false, true, rejected).unwrap());
         assert!(!is_rejected_or_aborted(false, true, accepted).unwrap());
-        // A rejected deployment or execution, or an aborted transaction, is in the index.
-        assert!(is_rejected_or_aborted(true, true, unread).unwrap());
-        assert!(is_rejected_or_aborted(true, false, unread).unwrap());
+        // A later abort can put the ID of an accepted or rejected transaction in the index.
+        assert!(!is_rejected_or_aborted(true, true, accepted).unwrap());
+        assert!(is_rejected_or_aborted(true, true, rejected).unwrap());
+        // An abort or the original ID of a rejected deployment or execution has no confirmation under that ID.
+        assert!(is_rejected_or_aborted::<MainnetV0>(true, true, || Ok(None)).unwrap());
+        assert!(is_rejected_or_aborted::<MainnetV0>(true, false, || Ok(None)).unwrap());
         // An accepted deployment or execution is not in the index.
         assert!(!is_rejected_or_aborted(false, false, unread).unwrap());
-        // A proof-less execution in the ledger has a confirmed transaction.
+        // A proof-less execution outside the index must have a confirmed transaction.
         assert!(is_rejected_or_aborted::<MainnetV0>(false, true, || Ok(None)).is_err());
+    }
+
+    #[test]
+    fn a_later_abort_does_not_change_the_proofless_vote_result() {
+        let rng = &mut snarkvm::prelude::TestRng::default();
+        let vote = snarkvm::ledger::test_helpers::sample_builtin_transaction(rng);
+        let accepted = ConfirmedTransaction::<MainnetV0>::AcceptedBuiltin(0, vote.clone(), vec![]);
+        let rejected = ConfirmedTransaction::<MainnetV0>::RejectedBuiltin(0, vote, vec![]);
+        assert!(!is_rejected_or_aborted(true, true, || Ok(Some(accepted))).unwrap());
+        assert!(is_rejected_or_aborted(true, true, || Ok(Some(rejected))).unwrap());
+        assert!(is_rejected_or_aborted::<MainnetV0>(true, true, || anyhow::bail!("read failed")).is_err());
     }
 
     #[test]
@@ -2438,7 +2337,14 @@ mod tests {
 #[cfg(test)]
 mod route_error_tests {
     use super::*;
-    use axum::http::StatusCode;
+    use axum::{http::StatusCode, response::IntoResponse};
+
+    #[test]
+    fn gone_errors_map_to_gone() {
+        let err = RestError::gone(anyhow::anyhow!("retired"));
+        assert_eq!(err, StatusCode::GONE);
+        assert_eq!(err.into_response().status(), StatusCode::GONE);
+    }
 
     #[test]
     fn missing_resource_errors_map_to_not_found() {

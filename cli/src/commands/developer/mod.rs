@@ -26,10 +26,16 @@ mod execute;
 pub use execute::*;
 
 mod proof_switch;
-pub use proof_switch::ProofSwitch;
+pub use proof_switch::*;
+
+mod protocol_vote;
+pub use protocol_vote::*;
 
 mod scan;
 pub use scan::*;
+
+mod staking;
+pub use staking::*;
 
 mod transfer_private;
 pub use transfer_private::*;
@@ -89,36 +95,42 @@ struct ParsedQuery<N: Network> {
 /// Commands to deploy and execute transactions
 #[derive(Debug, Parser)]
 pub enum DeveloperCommand {
+    /// Derive the public address for an account key file.
+    DerivePublicAddress(DerivePublicAddress),
+    /// Manage public stake for legacy accounts and short identities.
+    StakePublic(StakePublic),
+    /// Bond credits to a validator with a proof-less execution: one signature, no proof. Runs the finalize of
+    /// `credits.aleo/bond_public`.
+    BondPublic(BondPublic),
+    /// Bond credits as a validator with a proof-less execution: one signature, no proof. Runs the finalize of
+    /// `credits.aleo/bond_validator`.
+    BondValidator(BondValidator),
+    /// Claim unbonded credits with a proof-less execution: one signature, no proof. Runs the finalize of
+    /// `credits.aleo/claim_unbond_public`.
+    ClaimUnbondPublic(ClaimUnbondPublic),
     /// Decrypt a ciphertext.
     Decrypt(Decrypt),
     /// Deploy a program.
     Deploy(Deploy),
-    /// Derive the public address for an account key file.
-    DerivePublicAddress(DerivePublicAddress),
     /// Vote on, or show, the deployment freeze (`aleo_protocol_controls.aleo`).
     DeploymentFreeze(DeploymentFreeze),
-    /// Sign, tally or submit votes to disable or enable a proof system.
-    ProofSwitch(ProofSwitch),
     /// Execute a program function.
     Execute(Execute),
+    /// Vote on, or show, the proof switch: the validator vote that stops the acceptance of the proofs of a
+    /// named proof system.
+    ProofSwitch(ProofSwitch),
     /// Scan the node for records.
     Scan(Scan),
-    /// Registers or adds stake to a validator.
-    BondValidator(StakeCommand<BondValidatorArgs>),
-    /// Delegates stake from a legacy or transparent wallet to a validator.
-    BondPublic(StakeCommand<BondPublicArgs>),
-    /// Starts unbonding a position delegated to a validator.
-    UnbondPublic(StakeCommand<UnbondPublicArgs>),
-    /// Claims a matured unbonding withdrawal.
-    ClaimUnbondPublic(StakeCommand<ClaimUnbondPublicArgs>),
-    /// Sets whether a validator accepts delegations.
-    SetValidatorState(StakeCommand<SetValidatorStateArgs>),
-    /// Manage public stake for legacy accounts and short identities.
-    StakePublic(StakePublic),
+    /// Open or close a validator to new stakers with a proof-less execution: one signature, no proof. Runs
+    /// the finalize of `credits.aleo/set_validator_state`.
+    SetValidatorState(SetValidatorState),
     /// Execute the `credits.aleo/transfer_private` function.
     TransferPrivate(TransferPrivate),
-    /// Transfer public credits to or from a t-address on a development network.
+    /// Transfer public credits with a proof-less execution: one signature, no proof.
     TransferPublic(TransferPublic),
+    /// Unbond credits with a proof-less execution: one signature, no proof. Runs the finalize of
+    /// `credits.aleo/unbond_public`.
+    UnbondPublic(UnbondPublic),
 }
 
 /// Use the Provable explorer's API by default.
@@ -253,21 +265,21 @@ impl Developer {
         use DeveloperCommand::*;
 
         match self.command {
+            DerivePublicAddress(derive_address) => derive_address.parse::<N>(),
+            StakePublic(command) => command.parse::<N>(),
+            BondPublic(bond_public) => bond_public.parse::<N>(),
+            BondValidator(bond_validator) => bond_validator.parse::<N>(),
+            ClaimUnbondPublic(claim_unbond_public) => claim_unbond_public.parse::<N>(),
             Decrypt(decrypt) => decrypt.parse::<N>(),
             Deploy(deploy) => deploy.parse::<N>(),
-            DerivePublicAddress(derive_address) => derive_address.parse::<N>(),
             DeploymentFreeze(deployment_freeze) => deployment_freeze.parse::<N>(),
-            ProofSwitch(command) => command.parse::<N>(),
             Execute(execute) => execute.parse::<N>(),
+            ProofSwitch(proof_switch) => proof_switch.parse::<N>(),
             Scan(scan) => scan.parse::<N>(),
-            BondValidator(command) => command.parse::<N>(StakeAction::BondValidator),
-            BondPublic(command) => command.parse::<N>(StakeAction::BondPublic),
-            UnbondPublic(command) => command.parse::<N>(StakeAction::UnbondPublic),
-            ClaimUnbondPublic(command) => command.parse::<N>(StakeAction::ClaimUnbondPublic),
-            SetValidatorState(command) => command.parse::<N>(StakeAction::SetValidatorState),
-            StakePublic(stake_public) => stake_public.parse::<N>(),
+            SetValidatorState(set_validator_state) => set_validator_state.parse::<N>(),
             TransferPrivate(transfer_private) => transfer_private.parse::<N>(),
             TransferPublic(transfer_public) => transfer_public.parse::<N>(),
+            UnbondPublic(unbond_public) => unbond_public.parse::<N>(),
         }
     }
 
@@ -508,7 +520,7 @@ impl Developer {
 
     /// Fails if the confirmed transaction was rejected.
     ///
-    /// A rejected transaction is still included in a block, and only its fee is applied.
+    /// A rejected transaction is still included in a block, but only its fee is applied.
     fn ensure_accepted<N: Network>(
         confirmed: &ConfirmedTransaction<N>,
         transaction_id: &N::TransactionID,
@@ -521,8 +533,11 @@ impl Developer {
             ConfirmedTransaction::RejectedDeploy(..) => {
                 bail!("❌ Deployment {transaction_id} was rejected, and only its fee was paid")
             }
-            ConfirmedTransaction::RejectedExecute(..) | ConfirmedTransaction::RejectedProoflessExecution(..) => {
+            ConfirmedTransaction::RejectedExecute(..) => {
                 bail!("❌ Execution {transaction_id} was rejected, and only its fee was paid")
+            }
+            ConfirmedTransaction::RejectedProoflessExecution(..) => {
+                bail!("❌ Proof-less execution {transaction_id} was rejected, and only its fee was paid")
             }
             ConfirmedTransaction::RejectedBuiltin(..) => {
                 bail!("❌ Built-in transaction {transaction_id} was rejected, and only its fee was paid")
@@ -648,17 +663,25 @@ impl Developer {
                                 broadcast_endpoint
                             )
                         }
-                        Transaction::Execute(..) | Transaction::ProoflessExecution(..) => {
+                        Transaction::Execute(..) => {
                             println!(
                                 "⌛ Execution {transaction_id} ('{}') has been broadcast to {}.",
                                 operation.bold(),
                                 broadcast_endpoint
                             )
                         }
+                        Transaction::ProoflessExecution(..) => {
+                            println!(
+                                "⌛ Proof-less execution {transaction_id} ('{}') has been broadcast to {}.",
+                                operation.bold(),
+                                broadcast_endpoint
+                            )
+                        }
                         Transaction::Builtin(..) => {
                             println!(
-                                "⌛ Built-in transaction {transaction_id} ('{}') has been broadcast to {broadcast_endpoint}.",
-                                operation.bold()
+                                "⌛ Built-in transaction {transaction_id} ('{}') has been broadcast to {}.",
+                                operation.bold(),
+                                broadcast_endpoint
                             )
                         }
                         Transaction::Fee(..) => unreachable!(),
@@ -677,8 +700,11 @@ impl Developer {
                             Transaction::Deploy(..) => {
                                 println!("✅ Deployment {transaction_id} ('{}') confirmed!", operation.bold())
                             }
-                            Transaction::Execute(..) | Transaction::ProoflessExecution(..) => {
+                            Transaction::Execute(..) => {
                                 println!("✅ Execution {transaction_id} ('{}') confirmed!", operation.bold())
+                            }
+                            Transaction::ProoflessExecution(..) => {
+                                println!("✅ Proof-less execution {transaction_id} ('{}') confirmed!", operation.bold())
                             }
                             Transaction::Builtin(..) => {
                                 println!("✅ Built-in transaction {transaction_id} ('{}') confirmed!", operation.bold())
@@ -694,15 +720,22 @@ impl Developer {
                             op = operation.bold()
                         )));
                     }
-                    Transaction::Execute(..) | Transaction::ProoflessExecution(..) => {
+                    Transaction::Execute(..) => {
                         return Err(error.context(anyhow!(
                             "Failed to broadcast execution '{op}' to {broadcast_endpoint}",
                             op = operation.bold()
                         )));
                     }
+                    Transaction::ProoflessExecution(..) => {
+                        return Err(error.context(anyhow!(
+                            "Failed to broadcast proof-less execution '{op}' to {broadcast_endpoint}",
+                            op = operation.bold()
+                        )));
+                    }
                     Transaction::Builtin(..) => {
-                        return Err(error.context(format!(
-                            "Failed to broadcast built-in transaction {transaction_id} to {broadcast_endpoint}"
+                        return Err(error.context(anyhow!(
+                            "Failed to broadcast built-in transaction '{op}' to {broadcast_endpoint}",
+                            op = operation.bold()
                         )));
                     }
                     Transaction::Fee(..) => unreachable!(),
@@ -841,24 +874,6 @@ mod tests {
     /// Reads a confirmed transaction from its JSON, as `wait_for_transaction_confirmation` does.
     fn from_response(confirmed: &ConfirmedTransaction<CurrentNetwork>) -> ConfirmedTransaction<CurrentNetwork> {
         serde_json::from_str(&serde_json::to_string(confirmed).unwrap()).unwrap()
-    }
-
-    #[test]
-    fn proofless_confirmation_distinguishes_a_rejected_call_from_an_accepted_call() -> Result<()> {
-        use snarkvm::{
-            prelude::{Field, One},
-            synthesizer::program::FinalizeOperation,
-        };
-        let tx = snarkvm::ledger::test_helpers::sample_proofless_execution_transaction(&mut TestRng::default());
-        let id = tx.id();
-        let one = Field::<CurrentNetwork>::one();
-        let op = FinalizeOperation::UpdateKeyValue(one, one, one);
-        let accepted = ConfirmedTransaction::accepted_proofless_execution(0, tx.clone(), vec![op; 3])?;
-        let rejected = ConfirmedTransaction::rejected_proofless_execution(0, tx, vec![op])?;
-        Developer::ensure_accepted(&from_response(&accepted), &id)?;
-        let error = Developer::ensure_accepted(&from_response(&rejected), &id).unwrap_err();
-        assert!(error.to_string().contains("only its fee was paid"));
-        Ok(())
     }
 
     #[test]

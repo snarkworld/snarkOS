@@ -154,35 +154,28 @@ impl<N: Network> Message<N> {
     ///
     /// Each new `ConsensusVersion` adds an entry. Minor releases add entries, and snarkOS does not treat this
     /// as a breaking change.
-    pub const VERSIONS: &'static [(ConsensusVersion, u32)] = {
-        const HEIGHTS: &[(ConsensusVersion, u32)] = &MainnetV0::_CONSENSUS_VERSION_HEIGHTS;
-        const LATEST: ConsensusVersion = HEIGHTS[HEIGHTS.len() - 1].0;
-        let versions: &'static [_] = &[
-            (ConsensusVersion::V5, 17),
-            (ConsensusVersion::V7, 18),
-            (ConsensusVersion::V8, 19),
-            (ConsensusVersion::V9, 20),
-            (ConsensusVersion::V10, 21),
-            (ConsensusVersion::V11, 22),
-            (ConsensusVersion::V12, 23),
-            (ConsensusVersion::V13, 24),
-            (ConsensusVersion::V14, 25),
-            (ConsensusVersion::V15, 26),
-            (ConsensusVersion::V16, 27),
-            (ConsensusVersion::V17, 28),
-            (ConsensusVersion::V18, 29),
-            (ConsensusVersion::V19, 30),
-            (ConsensusVersion::V20, 31),
-            (ConsensusVersion::V21, 32),
-            (ConsensusVersion::V22, 33),
-            (ConsensusVersion::V23, Self::STATUS_MESSAGE_VERSION),
-            (ConsensusVersion::V24, 35),
-            (ConsensusVersion::V25, 36),
-            (LATEST, 37),
-        ];
-        // V26 is available only in builds with the development consensus schedule.
-        if LATEST as u16 == 26 { versions } else { versions.split_at(versions.len() - 1).0 }
-    };
+    pub const VERSIONS: &'static [(ConsensusVersion, u32)] = &[
+        (ConsensusVersion::V5, 17),
+        (ConsensusVersion::V7, 18),
+        (ConsensusVersion::V8, 19),
+        (ConsensusVersion::V9, 20),
+        (ConsensusVersion::V10, 21),
+        (ConsensusVersion::V11, 22),
+        (ConsensusVersion::V12, 23),
+        (ConsensusVersion::V13, 24),
+        (ConsensusVersion::V14, 25),
+        (ConsensusVersion::V15, 26),
+        (ConsensusVersion::V16, 27),
+        (ConsensusVersion::V17, 28),
+        (ConsensusVersion::V18, 29),
+        (ConsensusVersion::V19, 30),
+        (ConsensusVersion::V20, 31),
+        (ConsensusVersion::V21, 32),
+        (ConsensusVersion::V22, 33),
+        (ConsensusVersion::V23, Self::STATUS_MESSAGE_VERSION),
+        (ConsensusVersion::V24, 35),
+        (ConsensusVersion::V25, 36),
+    ];
 
     /// Returns the latest message version whose consensus upgrade has a scheduled block height.
     pub fn latest_message_version() -> u32 {
