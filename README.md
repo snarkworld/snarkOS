@@ -11,7 +11,7 @@
 
 ## Transparent public transfers on a local devnet
 
-Cargo pins the matching [snarkVM revision](https://github.com/snarkworld/snarkVM/commit/2cd99599761fab3d1724f6a84071b3ef8d121615) for this development network. The validator wire format requires matching builds on every development node.
+Cargo pins the matching [snarkVM revision](https://github.com/snarkworld/snarkVM/commit/865c685ec8974aac3261d6b795c87388407417a8) for this development network. The validator wire format requires matching builds on every development node.
 
 Derive fresh prototype identities for this build. For public-only accounts, `--public-tag` selects a 64-byte tag encoded as 128 hex digits. The default tag is zero. Use the same tag for derivation, payments, staking and `--dev-validator-public-tag` on validator restart. Keep nondefault tags with your backup. A public tag and a receiving address are mutually exclusive.
 
@@ -22,6 +22,10 @@ Build with `cargo build --locked --features dev-network` and start a disposable 
 The signed payment action is `transfer_public` for both legacy and short addresses. V25 enables payments in all four directions, staking, delegation and protocol votes together. All balances and staking positions use the shared `credits.aleo` mappings. General public program calls, private settlement for new identities and identity-signed deployments are inactive. This build does not support USDCx transfers by short identities.
 
 A validator changing identities must unbond, wait for maturity, claim and register again. Each delegator must also unbond and delegate again. Use a separate validator key for each network. Validator proposals, endorsements and peer handshakes carry a full signature with the public key and receiving commitment. A receiver verifies that these produce the claimed identity and checks the committee for the relevant round.
+
+From V25, a validator checks pending public fees against each payer’s confirmed balance when proposing or endorsing a batch. One transaction ID reserves its fee once. A discarded proposal releases its hold. Published holds expire on commitment, transaction expiry or round garbage collection. This is a local policy. A restart clears the in-memory reservations, and a balance change can still prevent settlement.
+
+A subdag with multiple typed certificates sends each validator key and receiving commitment once. Repeated signatures use an index local to that subdag. Start a fresh development ledger when upgrading from a build that used full signatures throughout those subdags.
 
 After height 29, run `.ci/test_t_transfers.py` with the funded legacy key and both transparent key files. Pass one `--observer` per additional node to compare their receipts and block commitments. Add `--check-rejection` to verify that a signed overspend debits only the fee and preserves its original intent ID. [Setup and test commands](https://github.com/snarkworld/snarkVM/tree/snarkVM-t-address#public-transfers-on-a-development-ledger)
 

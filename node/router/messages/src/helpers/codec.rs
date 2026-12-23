@@ -198,6 +198,189 @@ mod tests {
 
     type CurrentNetwork = snarkvm::prelude::MainnetV0;
 
+    #[test]
+    #[ignore = "slow"]
+    fn legacy_payer_with_64_ml_dsa_votes() -> snarkvm::prelude::Result<()> {
+        use snarkos_node_bft_events::{Event, EventCodec, TransmissionResponse};
+        use snarkvm::{
+            console::account::{
+                IdentitySignature,
+                KemBinding,
+                MlDsa65SigningKey,
+                ValidatorIdentity,
+                ValidatorSignature,
+                ZSigningKey,
+            },
+            ledger::{
+                block::{
+                    BuiltinAction,
+                    BuiltinAddress,
+                    BuiltinBody,
+                    ProofSwitchVote,
+                    ProofSystem,
+                    ProtocolVote,
+                    SignedBuiltin,
+                },
+                narwhal::{Data, Transmission, TransmissionID},
+            },
+            prelude::{Address, Field, PrivateKey, TestRng, bail},
+        };
+        let rng = &mut TestRng::fixed(54);
+        let payer = PrivateKey::<CurrentNetwork>::new(rng)?;
+        let vote = ProofSwitchVote {
+            network_id: CurrentNetwork::ID,
+            system: ProofSystem::Varuna,
+            action: ProofSwitchVote::ACTION_DISABLE,
+            nonce: 0,
+            expires: 420,
+        };
+        let message = vote.signing_bytes()?;
+        let mut entries = Vec::with_capacity(64);
+        for seed in 1u8..=64 {
+            let key = MlDsa65SigningKey::from_seed(&[seed; 32]);
+            let sig = IdentitySignature::sign_vote(ZSigningKey::MlDsa65(&key), KemBinding::NONE, &message)?;
+            entries.push((ValidatorIdentity::Transparent(sig.identity()), ValidatorSignature::Transparent(sig)));
+        }
+        let payload = ProtocolVote::<CurrentNetwork>::new(vote, entries)?;
+        assert!(payload.verify_signatures()?);
+        let mut body = BuiltinBody {
+            network: CurrentNetwork::ID,
+            genesis: Field::<CurrentNetwork>::from_u64(1).into(),
+            state_root: Field::<CurrentNetwork>::from_u64(2).into(),
+            salt: [4; 32],
+            expires_at: 420,
+            base_fee: 0,
+            priority_fee: 0,
+            signer: BuiltinAddress::Legacy(Address::try_from(&payer)?),
+            action: BuiltinAction::ProtocolVote(Box::new(payload)),
+        };
+        body.base_fee = body.minimum_base_fee()?;
+        assert_eq!(body.to_bytes_le()?.len(), 345_258);
+        let tx = Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &payer, rng)?)?;
+        let wire = tx.to_bytes_le()?;
+        assert_eq!(wire.len(), 345_453);
+        assert!(wire.len() <= CurrentNetwork::LATEST_MAX_TRANSACTION_SIZE());
+        let mut frames = BytesMut::new();
+        let mut router = MessageCodec::<CurrentNetwork>::default();
+        router.encode(Message::UnconfirmedTransaction(Box::new(tx.clone().into())), &mut frames)?;
+        let router_size = frames.len();
+        let Some(Message::UnconfirmedTransaction(decoded)) = router.decode(&mut frames)? else {
+            bail!("Expected a transaction");
+        };
+        assert_eq!(decoded.transaction_id, tx.id());
+        assert!(frames.is_empty());
+        let data = decoded.transaction;
+        let id = TransmissionID::Transaction(tx.id(), data.to_checksum::<CurrentNetwork>()?);
+        let mut bft = EventCodec::<CurrentNetwork>::default();
+        bft.encode(
+            Event::TransmissionResponse(TransmissionResponse::new(id, Transmission::Transaction(data))),
+            &mut frames,
+        )?;
+        let bft_size = frames.len();
+        let Some(Event::TransmissionResponse(decoded)) = bft.decode(&mut frames)? else {
+            bail!("Expected a BFT response");
+        };
+        assert!(frames.is_empty());
+        assert_eq!(decoded.transmission_id, id);
+        let Transmission::Transaction(Data::Buffer(bytes)) = decoded.transmission else {
+            bail!("Expected a buffered transaction");
+        };
+        assert_eq!(bytes.as_ref(), wire);
+        let Transaction::Builtin(_, signed) = Transaction::<CurrentNetwork>::from_bytes_le(&bytes)? else {
+            bail!("Expected a built-in transaction");
+        };
+        signed.verify()?;
+        let BuiltinAction::ProtocolVote(vote) = &signed.body.action else { bail!("Expected a protocol vote") };
+        assert!(vote.verify_signatures()?);
+        eprintln!(
+            "64 ML-DSA-65 entries, {} transaction bytes, {router_size} router bytes, {bft_size} BFT bytes",
+            wire.len()
+        );
+        Ok(())
+    }
+
+    /// Runs the real codecs over a byte stream. The block payload is opaque to both transports.
+    #[test]
+    #[ignore = "requires a dev-network build and at least 1 GiB of memory"]
+    fn oversized_v25_block_responses_over_loopback() -> std::io::Result<()> {
+        use snarkos_node_bft_events::{Event, EventCodec};
+        use snarkvm::ledger::narwhal::Data;
+        use std::{
+            io::{Error, Read, Write},
+            net::{Ipv4Addr, TcpListener, TcpStream},
+            time::{Duration, Instant},
+        };
+
+        fn round_trip<T: PartialEq>(
+            mut codec: impl Encoder<T, Error = Error> + Decoder<Item = T, Error = Error>,
+            item: T,
+            expected: T,
+            size: usize,
+        ) -> std::io::Result<()> {
+            let mut frames = BytesMut::new();
+            codec.encode(item, &mut frames)?;
+            let mut cursor = frames.as_ref();
+            let mut count = 0;
+            while !cursor.is_empty() {
+                let len = cursor.get_u32_le() as usize;
+                assert!(len <= (4 << 20) + 10);
+                assert!(cursor.starts_with(&u16::MAX.to_le_bytes()));
+                cursor.advance(len);
+                count += 1;
+            }
+            assert_eq!(count, (size + 21).div_ceil(4 << 20));
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+            let mut sender = TcpStream::connect(listener.local_addr()?)?;
+            let (mut receiver, _) = listener.accept()?;
+            sender.set_write_timeout(Some(Duration::from_secs(60)))?;
+            receiver.set_read_timeout(Some(Duration::from_secs(60)))?;
+            let start = Instant::now();
+            let send = std::thread::spawn(move || sender.write_all(&frames));
+            let mut pending = BytesMut::new();
+            let mut chunk = [0u8; 65521];
+            let mut received = None;
+            loop {
+                let n = receiver.read(&mut chunk)?;
+                if n == 0 {
+                    break;
+                }
+                pending.extend_from_slice(&chunk[..n]);
+                if let Some(item) = codec.decode(&mut pending)? {
+                    assert!(received.replace(item).is_none());
+                }
+            }
+            send.join().map_err(|_| Error::other("Loopback writer failed"))??;
+            assert!(pending.is_empty());
+            assert!(received == Some(expected));
+            eprintln!("{size} payload bytes in {count} frames over loopback in {:?}", start.elapsed());
+            Ok(())
+        }
+
+        let response = |size: usize| {
+            let mut payload = vec![42u8; size];
+            payload[0] = 1;
+            BlockResponse::<CurrentNetwork> {
+                request: BlockRequest { start_height: 300, end_height: 301 },
+                status: crate::BlockResponseStatus::Blocks,
+                blocks: Data::Buffer(payload.into()),
+                latest_consensus_version: Some(ConsensusVersion::V25),
+            }
+        };
+        assert!(CurrentNetwork::identities_active(300), "Use a dev-network build");
+        let router = response(129 << 20);
+        let mut before = router.clone();
+        before.request = BlockRequest { start_height: 1, end_height: 2 };
+        assert!(MessageCodec::default().encode(Message::BlockResponse(before), &mut BytesMut::new()).is_err());
+        round_trip(
+            MessageCodec::default(),
+            Message::BlockResponse(router.clone()),
+            Message::BlockResponse(router),
+            129 << 20,
+        )?;
+        let bft = response(257 << 20);
+        round_trip(EventCodec::default(), Event::BlockResponse(bft.clone()), Event::BlockResponse(bft), 257 << 20)
+    }
+
     #[proptest]
     fn unconfirmed_transaction(#[strategy(any_unconfirmed_transaction())] tx: UnconfirmedTransaction<CurrentNetwork>) {
         let mut bytes = BytesMut::new();

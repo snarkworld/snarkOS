@@ -6318,7 +6318,7 @@ dependencies = [
 [[package]]
 name = "snarkvm"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "rand 0.10.3",
@@ -6337,7 +6337,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-algorithms"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "ahash",
  "anyhow",
@@ -6364,7 +6364,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-algorithms-cuda"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "blst",
@@ -6378,7 +6378,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-circuit-account",
  "snarkvm-circuit-algorithms",
@@ -6392,7 +6392,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-account"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-circuit-network",
  "snarkvm-circuit-types",
@@ -6402,7 +6402,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-algorithms"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-circuit-types",
  "snarkvm-console-algorithms",
@@ -6412,7 +6412,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-collections"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-circuit-algorithms",
  "snarkvm-circuit-types",
@@ -6422,7 +6422,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-environment"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -6442,12 +6442,12 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-environment-witness"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 
 [[package]]
 name = "snarkvm-circuit-network"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-circuit-algorithms",
  "snarkvm-circuit-collections",
@@ -6458,7 +6458,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-program"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-circuit-account",
  "snarkvm-circuit-algorithms",
@@ -6472,7 +6472,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-address",
@@ -6487,7 +6487,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-address"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6500,7 +6500,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-boolean"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-console-types-boolean",
@@ -6509,7 +6509,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-field"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6519,7 +6519,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-group"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6531,7 +6531,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-integers"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6543,7 +6543,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-scalar"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6554,7 +6554,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-circuit-types-string"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-circuit-environment",
  "snarkvm-circuit-types-boolean",
@@ -6566,7 +6566,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-console-account",
  "snarkvm-console-algorithms",
@@ -6579,7 +6579,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-account"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "blake2",
  "bs58",
@@ -6600,7 +6600,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-algorithms"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "blake2s_simd",
  "hex",
@@ -6619,7 +6619,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-collections"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "rayon",
  "serde",
@@ -6630,7 +6630,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-network"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "enum-iterator",
@@ -6650,7 +6650,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-network-environment"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "bech32",
@@ -6668,7 +6668,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-program"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "enum-iterator",
  "indexmap 2.14.2",
@@ -6687,7 +6687,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-address",
@@ -6702,7 +6702,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-address"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-boolean",
@@ -6713,7 +6713,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-boolean"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-console-network-environment",
 ]
@@ -6721,7 +6721,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-field"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "smallvec",
  "snarkvm-console-network-environment",
@@ -6732,7 +6732,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-group"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-boolean",
@@ -6743,7 +6743,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-integers"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-boolean",
@@ -6754,7 +6754,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-scalar"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-boolean",
@@ -6765,7 +6765,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-console-types-string"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-console-network-environment",
  "snarkvm-console-types-boolean",
@@ -6776,7 +6776,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-curves"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "rand 0.10.3",
  "serde",
@@ -6788,7 +6788,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-fields"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "itertools 0.15.0",
@@ -6804,7 +6804,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -6833,7 +6833,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-authority"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "rand 0.10.3",
@@ -6845,7 +6845,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-block"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -6869,7 +6869,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-committee"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -6887,7 +6887,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-ledger-narwhal-batch-certificate",
  "snarkvm-ledger-narwhal-batch-header",
@@ -6900,7 +6900,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-batch-certificate"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "indexmap 2.14.2",
  "rayon",
@@ -6913,7 +6913,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-batch-header"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "indexmap 2.14.2",
  "serde_json",
@@ -6924,7 +6924,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-data"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "bytes",
  "serde_json",
@@ -6935,7 +6935,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-subdag"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "indexmap 2.14.2",
  "rayon",
@@ -6950,7 +6950,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-transmission"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "bytes",
  "serde_json",
@@ -6963,7 +6963,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-narwhal-transmission-id"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-console",
  "snarkvm-ledger-puzzle",
@@ -6972,7 +6972,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-puzzle"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "bincode",
@@ -6990,7 +6990,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-puzzle-epoch"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "colored",
@@ -7010,7 +7010,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-query"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7027,7 +7027,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-store"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "bincode",
@@ -7054,7 +7054,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-ledger-test-helpers"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "snarkvm-algorithms",
  "snarkvm-circuit",
@@ -7071,7 +7071,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-metrics"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "metrics",
 ]
@@ -7079,7 +7079,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-parameters"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "cfg-if",
@@ -7098,7 +7098,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-synthesizer"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "indexmap 2.14.2",
@@ -7132,7 +7132,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-synthesizer-error"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "snarkvm-circuit-environment",
@@ -7144,7 +7144,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-synthesizer-process"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "colored",
  "indexmap 2.14.2",
@@ -7168,7 +7168,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-synthesizer-program"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "enum-iterator",
  "indexmap 2.14.2",
@@ -7189,7 +7189,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-synthesizer-snark"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "bincode",
  "serde_json",
@@ -7202,7 +7202,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-utilities"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "anyhow",
  "bincode",
@@ -7228,7 +7228,7 @@ dependencies = [
 [[package]]
 name = "snarkvm-utilities-derives"
 version = "5.1.0"
-source = "git+https://github.com/snarkworld/snarkVM.git?rev=2cd99599761fab3d1724f6a84071b3ef8d121615#2cd99599761fab3d1724f6a84071b3ef8d121615"
+source = "git+https://github.com/snarkworld/snarkVM.git?rev=865c685ec8974aac3261d6b795c87388407417a8#865c685ec8974aac3261d6b795c87388407417a8"
 dependencies = [
  "proc-macro2",
  "quote",
