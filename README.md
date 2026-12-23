@@ -11,7 +11,7 @@
 
 ## Transparent public transfers on a local devnet
 
-Cargo pins the matching [snarkVM revision](https://github.com/snarkworld/snarkVM/commit/865c685ec8974aac3261d6b795c87388407417a8) for this development network. The validator wire format requires matching builds on every development node.
+Cargo pins the matching [snarkVM revision](https://github.com/snarkworld/snarkVM/commit/17da469f3502925ca71960a9d1b83fa4cf3df76a) for this development network. The validator wire format requires matching builds on every development node.
 
 Derive fresh prototype identities for this build. For public-only accounts, `--public-tag` selects a 64-byte tag encoded as 128 hex digits. The default tag is zero. Use the same tag for derivation, payments, staking and `--dev-validator-public-tag` on validator restart. Keep nondefault tags with your backup. A public tag and a receiving address are mutually exclusive.
 
