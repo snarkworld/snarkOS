@@ -34,8 +34,8 @@ use snarkvm::{
     },
     ledger::{
         Block,
-        BuiltinAction,
         BuiltinAddress,
+        IntentAction,
         Ledger,
         Transaction,
         authority::Authority,
@@ -520,8 +520,8 @@ fn verify_calls(ledger: &ReplayLedger, block: &Block<N>, scenario: &Scenario) ->
         };
         if let Some(staker) = staker {
             ensure!(
-                matches!(confirmed.transaction(), Transaction::Builtin(_, signed)
-                    if matches!(signed.body.action, BuiltinAction::ClaimUnbondPublic { staker: actual } if actual == BuiltinAddress::Transparent(staker))
+                matches!(confirmed.transaction(), Transaction::ProoflessExecution(_, signed)
+                    if signed.body.action == IntentAction::claim_unbond_public(BuiltinAddress::Transparent(staker))
                         && matches!(signed.body.signer, BuiltinAddress::Transparent(payer) if payer != staker)),
                 "Receipt '{name}' differs from the expected third-party native claim"
             );

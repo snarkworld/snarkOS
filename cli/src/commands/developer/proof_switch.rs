@@ -15,7 +15,7 @@
 
 use super::{
     Developer,
-    transfer_public::{BuiltinOptions, KeyFile},
+    transfer_public::{IntentOptions, KeyFile},
 };
 use crate::helpers::args::prepare_endpoint;
 use anyhow::{Context, Result, bail, ensure};
@@ -24,7 +24,15 @@ use indexmap::IndexMap;
 use snarkvm::{
     console::account::{ValidatorIdentity, ValidatorSignature},
     ledger::{
-        block::{BuiltinAction, MAX_PROTOCOL_VOTE_ENTRIES, ProofSwitchVote, ProofSystem, ProtocolVote},
+        block::{
+            FreezeVote,
+            IntentAction,
+            MAX_PROTOCOL_VOTE_ENTRIES,
+            ProofSwitchVote,
+            ProofSystem,
+            ProtocolVote,
+            ProtocolVoteMessage,
+        },
         committee::Committee,
     },
     prelude::{Literal, Network, Plaintext, TAddress, Value},
@@ -48,10 +56,6 @@ pub struct ProofSwitch {
 enum Change {
     Disable,
     Enable,
-    /// Freeze deployments after 60 blocks until 201,600 blocks from approval.
-    Freeze,
-    /// End a pending or active deployment freeze.
-    Thaw,
 }
 
 #[derive(Debug, Args)]
@@ -101,9 +105,9 @@ enum Action {
         #[command(flatten)]
         votes: Collected,
         #[command(flatten)]
-        payer: Box<BuiltinOptions>,
+        payer: Box<IntentOptions>,
         /// Limit the lifetime of the submission independently of the vote.
-        #[arg(long, conflicts_with = "expires_at")]
+        #[arg(long, conflicts_with_all = ["expires_at","expires_in"])]
         transaction_expires_in: Option<u32>,
     },
 }
@@ -146,7 +150,7 @@ impl<N: Network> Snapshot<N> {
             let nonce = match read(NONCE_MAPPING)? {
                 Some(Value::Plaintext(Plaintext::Literal(Literal::U64(n), _))) => *n,
                 None => 0,
-                Some(_) => bail!("Unexpected proof-switch nonce"),
+                Some(_) => bail!("Unexpected protocol control nonce"),
             };
             let window = read(FREEZE_MAPPING)?.as_ref().map(FreezeWindow::from_value).transpose()?.unwrap_or_default();
             let committee = Developer::http_get_json::<N, Committee<N>>(&endpoint, "committee/latest")?
@@ -155,7 +159,7 @@ impl<N: Network> Snapshot<N> {
                 return Ok(Self { height, nonce, window, committee });
             }
         }
-        bail!("Could not read the proof switch and committee at a single height")
+        bail!("Could not read the protocol control and committee at a single height")
     }
 
     fn check(&self, vote: &ProofSwitchVote) -> Result<()> {
@@ -175,7 +179,7 @@ fn parse_entry<N: Network>(line: &str) -> Result<(ValidatorIdentity<N>, Validato
     }
 }
 
-struct Tally<N: Network> {
+pub(super) struct Tally<N: Network> {
     payload: ProtocolVote<N>,
     stake: u64,
     threshold: u64,
@@ -183,12 +187,41 @@ struct Tally<N: Network> {
 }
 
 impl<N: Network> Tally<N> {
+    pub(super) fn report(&self, height: u32) -> String {
+        serde_json::json!({"height":height,"signers":self.payload.entries.len(),"signed_stake":self.stake,"threshold":self.threshold,"quorum":self.quorum(),"problems":self.problems}).to_string()
+    }
+
+    pub(super) fn submit(
+        self,
+        height: u32,
+        mut payer: IntentOptions,
+        transaction_expires_in: Option<u32>,
+    ) -> Result<String> {
+        for problem in &self.problems {
+            eprintln!("{problem}");
+        }
+        ensure!(self.quorum(), "Insufficient signed stake ({} of {} required)", self.stake, self.threshold);
+        let expiry = match payer.expires_at {
+            Some(h) => h,
+            None => height
+                .checked_add(
+                    transaction_expires_in
+                        .or(payer.expires_in)
+                        .unwrap_or(super::transfer_public::DEFAULT_EXPIRY_BLOCKS),
+                )
+                .context("Transaction expiry exceeds u32")?,
+        };
+        payer.expires_at = Some(expiry.min(self.payload.vote.expires()));
+        payer.submit(IntentAction::ProtocolVote(Box::new(self.payload)), "protocol_vote")
+    }
+
     fn quorum(&self) -> bool {
         self.stake >= self.threshold
     }
 }
 
-fn tally<N: Network>(committee: &Committee<N>, vote: ProofSwitchVote, lines: &str) -> Result<Tally<N>> {
+fn tally<N: Network>(committee: &Committee<N>, vote: impl Into<ProtocolVoteMessage>, lines: &str) -> Result<Tally<N>> {
+    let vote = vote.into();
     let mut valid = IndexMap::new();
     let mut problems = Vec::new();
     let fields = vote.to_fields::<N>()?;
@@ -225,10 +258,20 @@ fn tally<N: Network>(committee: &Committee<N>, vote: ProofSwitchVote, lines: &st
     Ok(Tally { payload, stake, threshold: committee.quorum_threshold(), problems })
 }
 
+pub(super) fn freeze_tally<N: Network>(endpoint: Uri, vote: FreezeVote, signatures: &str) -> Result<(u32, Tally<N>)> {
+    use snarkvm::synthesizer::process::aleo_protocol_controls::{DEPLOYMENT_FREEZE_KEY, apply_freeze_vote};
+    let state = Snapshot::<N>::read(endpoint, DEPLOYMENT_FREEZE_KEY)?;
+    let candidate = state.height.checked_add(1).context("No next block")?;
+    apply_freeze_vote::<N>(&vote, candidate, state.nonce, state.window)
+        .context("Invalid, stale or expired deployment freeze vote")?;
+    let lines = fs::read_to_string(signatures).context("Cannot read collected votes")?;
+    Ok((state.height, tally(&state.committee, vote, &lines)?))
+}
+
 impl Collected {
     fn check<N: Network>(&self, endpoint: Uri) -> Result<(u32, Tally<N>)> {
         let vote = parse_payload::<N>(&self.payload)?;
-        let state = Snapshot::<N>::read(endpoint, vote.control_key())?;
+        let state = Snapshot::<N>::read(endpoint, vote.system.control_key())?;
         state.check(&vote)?;
         let votes = tally(
             &state.committee,
@@ -257,11 +300,8 @@ impl ProofSwitch {
                 let action = match action {
                     Change::Disable => ProofSwitchVote::ACTION_DISABLE,
                     Change::Enable => ProofSwitchVote::ACTION_ENABLE,
-                    Change::Freeze => ProofSwitchVote::ACTION_FREEZE,
-                    Change::Thaw => ProofSwitchVote::ACTION_THAW,
                 };
-                let control = ProofSwitchVote { network_id: N::ID, system, action, nonce: 0, expires: 0 };
-                let s = Snapshot::<N>::read(endpoint, control.control_key())?;
+                let s = Snapshot::<N>::read(endpoint, system.control_key())?;
                 let vote = ProofSwitchVote {
                     network_id: N::ID,
                     system,
@@ -272,25 +312,14 @@ impl ProofSwitch {
                 s.check(&vote)?;
                 Ok(vote.literal())
             }
-            Action::Sign { payload, key } => key.sign_vote::<N>(&parse_payload::<N>(&payload)?),
+            Action::Sign { payload, key } => key.sign_vote::<N>(&parse_payload::<N>(&payload)?.into()),
             Action::Tally { endpoint, votes } => {
                 let (height, t) = votes.check::<N>(endpoint)?;
-                Ok(serde_json::json!({"height":height,"signers":t.payload.entries.len(),"signed_stake":t.stake,"threshold":t.threshold,"quorum":t.quorum(),"problems":t.problems}).to_string())
+                Ok(t.report(height))
             }
-            Action::Submit { mut payer, votes, transaction_expires_in } => {
+            Action::Submit { payer, votes, transaction_expires_in } => {
                 let (height, t) = votes.check::<N>(payer.endpoint.clone())?;
-                for problem in &t.problems {
-                    eprintln!("{problem}");
-                }
-                ensure!(t.quorum(), "Insufficient signed stake ({} of {} required)", t.stake, t.threshold);
-                let expiry = match payer.expires_at {
-                    Some(h) => h,
-                    None => height
-                        .checked_add(transaction_expires_in.unwrap_or(super::transfer_public::DEFAULT_EXPIRY_BLOCKS))
-                        .context("Transaction expiry exceeds u32")?,
-                };
-                payer.expires_at = Some(expiry.min(t.payload.vote.expires));
-                payer.submit(BuiltinAction::ProtocolVote(Box::new(t.payload)), "protocol_vote")
+                t.submit(height, *payer, transaction_expires_in)
             }
         }
     }
@@ -321,14 +350,10 @@ mod tests {
         vote.network_id = 0;
         assert!(parse_payload::<N>(&vote.literal()).is_err());
         vote.network_id = N::ID;
-        vote.action = 3;
-        assert_eq!(parse_payload::<N>(&vote.literal())?, vote);
-        check_state::<N>(&vote, 80, 3, idle)?;
-        vote.action = 4;
-        check_state::<N>(&vote, 80, 3, disabled)?;
-        assert!(check_state::<N>(&vote, 80, 3, idle).is_err());
-        vote.action = 5;
-        assert!(parse_payload::<N>(&vote.literal()).is_err());
+        for reserved in [3, 4, 5] {
+            vote.action = reserved;
+            assert!(parse_payload::<N>(&vote.literal()).is_err());
+        }
         Ok(())
     }
 
@@ -367,6 +392,8 @@ mod tests {
     fn mixed_signatures_count_once_and_bind_payload() -> Result<()> {
         let vote = sample();
         let legacy = PrivateKey::<N>::new(&mut rand::rng())?;
+        let freeze = FreezeVote { network_id: N::ID, action: 1, duration: 80, nonce: 0, expires: 123 };
+        let mut freezes = Vec::new();
         let mut rows = Vec::new();
         let mut members = indexmap::IndexMap::new();
         let unit = 10_000_000_000_000u64;
@@ -395,6 +422,17 @@ mod tests {
                 members.insert(identity, (unit, true, 0));
             }
             rows.push(row);
+            let freeze_cmd = super::super::deployment_freeze::DeploymentFreeze::try_parse_from([
+                "deployment-freeze",
+                "sign",
+                "--payload",
+                &freeze.literal(),
+                "--scheme",
+                scheme,
+                "--private-key-file",
+                &file.path().to_string_lossy(),
+            ])?;
+            freezes.push(freeze_cmd.parse::<N>()?);
         }
         let committee = Committee::<N>::new_typed(1, members)?;
         assert!(parse_entry::<N>(&format!("{} extra", rows[0])).is_err());
@@ -407,6 +445,11 @@ mod tests {
         assert!(valid.quorum());
         assert!(valid.payload.verify_signatures()?);
         assert_eq!(valid.stake, 3 * unit);
+        let signed = freezes[..3].join("\n");
+        let frozen = tally(&committee, freeze, &signed)?;
+        assert!(frozen.quorum() && frozen.payload.verify_signatures()?);
+        assert_eq!(tally(&committee, vote, &signed)?.stake, 0);
+        assert_eq!(tally(&committee, FreezeVote { duration: 81, ..freeze }, &signed)?.stake, 0);
         let replay = tally(&committee, ProofSwitchVote { nonce: 4, ..vote }, &rows[..3].join("\n"))?;
         assert_eq!(replay.stake, 0);
         assert_eq!(replay.problems.len(), 3);

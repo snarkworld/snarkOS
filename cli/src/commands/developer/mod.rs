@@ -103,7 +103,17 @@ pub enum DeveloperCommand {
     Execute(Execute),
     /// Scan the node for records.
     Scan(Scan),
-    /// Manage public stake for t-addresses on a development network.
+    /// Registers or adds stake to a validator.
+    BondValidator(StakeCommand<BondValidatorArgs>),
+    /// Delegates stake from a legacy or transparent wallet to a validator.
+    BondPublic(StakeCommand<BondPublicArgs>),
+    /// Starts unbonding a position delegated to a validator.
+    UnbondPublic(StakeCommand<UnbondPublicArgs>),
+    /// Claims a matured unbonding withdrawal.
+    ClaimUnbondPublic(StakeCommand<ClaimUnbondPublicArgs>),
+    /// Sets whether a validator accepts delegations.
+    SetValidatorState(StakeCommand<SetValidatorStateArgs>),
+    /// Manage public stake for legacy accounts and short identities.
     StakePublic(StakePublic),
     /// Execute the `credits.aleo/transfer_private` function.
     TransferPrivate(TransferPrivate),
@@ -250,6 +260,11 @@ impl Developer {
             ProofSwitch(command) => command.parse::<N>(),
             Execute(execute) => execute.parse::<N>(),
             Scan(scan) => scan.parse::<N>(),
+            BondValidator(command) => command.parse::<N>(StakeAction::BondValidator),
+            BondPublic(command) => command.parse::<N>(StakeAction::BondPublic),
+            UnbondPublic(command) => command.parse::<N>(StakeAction::UnbondPublic),
+            ClaimUnbondPublic(command) => command.parse::<N>(StakeAction::ClaimUnbondPublic),
+            SetValidatorState(command) => command.parse::<N>(StakeAction::SetValidatorState),
             StakePublic(stake_public) => stake_public.parse::<N>(),
             TransferPrivate(transfer_private) => transfer_private.parse::<N>(),
             TransferPublic(transfer_public) => transfer_public.parse::<N>(),
@@ -501,11 +516,12 @@ impl Developer {
         match confirmed {
             ConfirmedTransaction::AcceptedDeploy(..)
             | ConfirmedTransaction::AcceptedExecute(..)
+            | ConfirmedTransaction::AcceptedProoflessExecution(..)
             | ConfirmedTransaction::AcceptedBuiltin(..) => Ok(()),
             ConfirmedTransaction::RejectedDeploy(..) => {
                 bail!("❌ Deployment {transaction_id} was rejected, and only its fee was paid")
             }
-            ConfirmedTransaction::RejectedExecute(..) => {
+            ConfirmedTransaction::RejectedExecute(..) | ConfirmedTransaction::RejectedProoflessExecution(..) => {
                 bail!("❌ Execution {transaction_id} was rejected, and only its fee was paid")
             }
             ConfirmedTransaction::RejectedBuiltin(..) => {
@@ -536,7 +552,7 @@ impl Developer {
     }
 
     /// Gets the public account balance of an Aleo Address (in microcredits).
-    fn get_public_balance<N: Network>(endpoint: &Uri, address: &Address<N>) -> Result<Option<u64>> {
+    fn get_public_balance<N: Network>(endpoint: &Uri, address: &impl std::fmt::Display) -> Result<Option<u64>> {
         // Request the balance from the endpoint.
         let result = Self::get_mapping_value::<N>(endpoint, "credits.aleo", "account", address)?;
 
@@ -632,7 +648,7 @@ impl Developer {
                                 broadcast_endpoint
                             )
                         }
-                        Transaction::Execute(..) => {
+                        Transaction::Execute(..) | Transaction::ProoflessExecution(..) => {
                             println!(
                                 "⌛ Execution {transaction_id} ('{}') has been broadcast to {}.",
                                 operation.bold(),
@@ -661,7 +677,7 @@ impl Developer {
                             Transaction::Deploy(..) => {
                                 println!("✅ Deployment {transaction_id} ('{}') confirmed!", operation.bold())
                             }
-                            Transaction::Execute(..) => {
+                            Transaction::Execute(..) | Transaction::ProoflessExecution(..) => {
                                 println!("✅ Execution {transaction_id} ('{}') confirmed!", operation.bold())
                             }
                             Transaction::Builtin(..) => {
@@ -678,7 +694,7 @@ impl Developer {
                             op = operation.bold()
                         )));
                     }
-                    Transaction::Execute(..) => {
+                    Transaction::Execute(..) | Transaction::ProoflessExecution(..) => {
                         return Err(error.context(anyhow!(
                             "Failed to broadcast execution '{op}' to {broadcast_endpoint}",
                             op = operation.bold()
@@ -825,6 +841,24 @@ mod tests {
     /// Reads a confirmed transaction from its JSON, as `wait_for_transaction_confirmation` does.
     fn from_response(confirmed: &ConfirmedTransaction<CurrentNetwork>) -> ConfirmedTransaction<CurrentNetwork> {
         serde_json::from_str(&serde_json::to_string(confirmed).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn proofless_confirmation_distinguishes_a_rejected_call_from_an_accepted_call() -> Result<()> {
+        use snarkvm::{
+            prelude::{Field, One},
+            synthesizer::program::FinalizeOperation,
+        };
+        let tx = snarkvm::ledger::test_helpers::sample_proofless_execution_transaction(&mut TestRng::default());
+        let id = tx.id();
+        let one = Field::<CurrentNetwork>::one();
+        let op = FinalizeOperation::UpdateKeyValue(one, one, one);
+        let accepted = ConfirmedTransaction::accepted_proofless_execution(0, tx.clone(), vec![op; 3])?;
+        let rejected = ConfirmedTransaction::rejected_proofless_execution(0, tx, vec![op])?;
+        Developer::ensure_accepted(&from_response(&accepted), &id)?;
+        let error = Developer::ensure_accepted(&from_response(&rejected), &id).unwrap_err();
+        assert!(error.to_string().contains("only its fee was paid"));
+        Ok(())
     }
 
     #[test]

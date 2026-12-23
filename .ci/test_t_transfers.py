@@ -105,8 +105,36 @@ def balances(api, addresses, timeout):
     return wait_for("read all three balances at a common height", snapshot, timeout)
 
 
+def credits_call(transaction):
+    """Decode the signed edition-zero credits call using the program's input order."""
+    body = transaction["proofless_execution"]["body"]
+    if (transaction["type"], body["program"], body["edition"]) != ("proofless_execution", "credits.aleo", 0):
+        raise ValueError("Unexpected proof-less program or edition")
+    names = {
+        "transfer_public": ("recipient", "amount"),
+        "bond_public": ("validator", "withdrawal", "amount"),
+        "bond_validator": ("withdrawal", "amount", "commission"),
+        "unbond_public": ("staker", "amount"),
+        "claim_unbond_public": ("staker",),
+        "set_validator_state": ("is_open",),
+    }[body["function"]]
+    if len(names) != len(body["inputs"]):
+        raise ValueError("Wrong credits input count")
+    fields = {}
+    for name, value in zip(names, body["inputs"]):
+        if name in ("amount", "commission"):
+            suffix = "u64" if name == "amount" else "u8"
+            if not re.fullmatch(r"(0|[1-9][0-9]*)" + suffix, value):
+                raise ValueError(f"Invalid {name} literal")
+            value = int(value[:-len(suffix)])
+        elif name == "is_open":
+            value = {"true": True, "false": False}[value]
+        fields[name] = value
+    return {**body, **fields}
+
+
 def confirmation_details(tx_id, receipt):
-    body = receipt["transaction"]["transaction"]["builtin"]["body"]
+    body = credits_call(receipt["transaction"]["transaction"])
     return {
         "id": tx_id, "block_height": receipt["block_height"], "block_hash": receipt["block_hash"],
         "sender": body["signer"], "recipient": body["recipient"], "amount_microcredits": body["amount"],
@@ -184,7 +212,7 @@ def main():
                     raise ValueError(f"Incorrect confirmation for {tx_id}")
                 if not receipts and transaction != tx:
                     raise ValueError("Confirmed deposit differs from the signed transaction")
-                body = transaction["builtin"]["body"]
+                body = credits_call(transaction)
                 if (body["signer"], body["recipient"], body["amount"]) != (addresses[sender], addresses[recipient], amount):
                     raise ValueError("Confirmed payment differs from the requested transfer")
                 expected[addresses[sender]] -= amount + body["base_fee"] + body["priority_fee"]
@@ -223,7 +251,7 @@ def main():
             amount = starting_balances[signer] + 1
             tx = signed_transfer(payer, recipient, amount, Path(tmp_dir) / "overspend.json")
             tx_id = tx["id"]
-            body = tx["builtin"]["body"]
+            body = credits_call(tx)
             if (body["signer"], body["recipient"], body["amount"]) != (signer, recipient, amount):
                 raise ValueError("Signed transaction differs from the requested overspend")
             fee = body["base_fee"] + body["priority_fee"]
@@ -234,7 +262,7 @@ def main():
 
             receipt = wait_for(tx_id, lambda: confirmed(api, tx_id), options.timeout)
             confirmation = receipt["transaction"]
-            if (confirmation["status"], confirmation["type"]) != ("rejected", "builtin"):
+            if (confirmation["status"], confirmation["type"]) != ("rejected", "proofless_execution"):
                 raise ValueError(f"Expected a rejected built-in receipt for {tx_id}")
             if confirmation["transaction"] != tx:
                 raise ValueError(f"Rejected receipt does not preserve the original signed intent {tx_id}")

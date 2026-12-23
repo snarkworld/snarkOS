@@ -8,7 +8,7 @@ from urllib.parse import quote
 from test_t_staking import (
     ACTIVATION, CREDIT, DELEGATION, DELAY, SELF_BOND, committed_blocks, compact, field, integer, require,
 )
-from test_t_transfers import ACTIVATION_HEIGHT, confirmed, mapping_key, request, verify_checkpoints, wait_for
+from test_t_transfers import credits_call, ACTIVATION_HEIGHT, confirmed, mapping_key, request, verify_checkpoints, wait_for
 
 
 LEGACY = "credits.aleo"
@@ -172,7 +172,7 @@ class HandoffAccounting:
                 and roster["total_stake"] == sum(row[0] for row in expected.values())
                 and roster["starting_round"] == metadata["round"], f"Wrong committee at height {metadata['height']}")
 
-    def _builtin(self, label, body, height, outcome):
+    def _proofless_call(self, label, body, height, outcome):
         payer = body["signer"]
         function = body["function"]
         if label is None:
@@ -254,13 +254,13 @@ class HandoffAccounting:
     def _apply(self, label, tx, height):
         outcome = tx["status"]
         transaction = tx["transaction"]
-        if tx["type"] == "builtin":
-            body = transaction["builtin"]["body"]
+        if tx["type"] == "proofless_execution":
+            body = credits_call(transaction)
             require(body["network"] == 1 and body["genesis"] == self.evidence["genesis_hash"],
-                    f"Wrong built-in network or genesis for {label}")
+                    f"Wrong proof-less network or genesis for {label}")
             payer, base, priority = body["signer"], body["base_fee"], body["priority_fee"]
             self._charge(payer, base, priority)
-            action = self._builtin(label, body, height, outcome)
+            action = self._proofless_call(label, body, height, outcome)
         else:
             require(tx["type"] == "execute", f"Non-fixture transaction type for {label}")
             payer, base, priority = public_fee(transaction)
@@ -336,7 +336,7 @@ class HandoffAccounting:
                 if committed_id in pending:
                     label, txid, receipt, reason = pending.pop(committed_id)
                 else:
-                    require(h <= M1_LAST_HEIGHT and tx["type"] == "builtin",
+                    require(h <= M1_LAST_HEIGHT and tx["type"] == "proofless_execution",
                             f"Untracked transaction {committed_id} at height {h}")
                     label, txid = None, committed_id
                     receipt = confirmed(self.apis[0], txid)

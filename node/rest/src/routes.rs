@@ -33,7 +33,7 @@ use snarkvm::{
         Program,
         ToBytes,
         Value,
-        block::Transaction,
+        block::{ConfirmedTransaction, Transaction},
     },
     synthesizer::{
         process::aleo_protocol_controls::is_built_in_program,
@@ -1635,8 +1635,9 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// POST /<network>/transaction/broadcast
     ///
     /// The route checks each transaction's fee, as gossip does; a validator's BFT worker checks the transaction
-    /// in full before it enters a batch. A transaction without a fee transition is checked in full. A transaction whose global
-    /// state root this node still does not know after the wait below is rejected. The `check_transaction` query
+    /// in full before it enters a batch. A transaction without a fee transition (a proof-less execution, or an
+    /// execution without a fee) is checked in full. A transaction whose global state root this node still does not know
+    /// after the wait below is rejected. The `check_transaction` query
     /// parameter only selects the 203 below.
     ///
     /// A 2xx means the transaction passed that check against this node's state and this node took custody of
@@ -1656,7 +1657,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     /// |--------|-----------------------------------------|
     /// | 400    | `malformed_body`, `too_large`           |
     /// | 409    | `already_rejected`, `already_aborted`   |
-    /// | 422    | `invalid_transaction`, `deployments_frozen` |
+    /// | 422    | `invalid_transaction`, `deployments_frozen`, `proofs_disabled` |
     /// | 429    | `verification_busy`                     |
     /// | 503    | `node_syncing`, `pool_full` (with `Retry-After`), `no_peers` |
     ///
@@ -1678,11 +1679,11 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
             Err(other_rejection) => return Err(other_rejection.into()),
         };
 
-        // Turn deployments away while they are frozen, before any other check. The refusal is a 422 with the
-        // code `deployments_frozen` (see `From<anyhow::Error> for RestError`).
-        if tx.is_deploy() {
-            check_deployment_not_frozen(rest.deployment_freeze.policy(&rest.ledger))?;
-        }
+        // Turn away a transaction that the admission policy refuses, before any other check: a deployment
+        // while deployments are frozen, and every transaction that carries a proof while proofs are disabled.
+        // The refusal is a 422 with the code `deployments_frozen` or `proofs_disabled` (see
+        // `From<anyhow::Error> for RestError`).
+        AdmissionClass::of(&tx).check(|| rest.admission_policy.policy(&rest.ledger))?;
 
         // If the transaction exceeds the transaction size limit, return an error.
         // The buffer is initially roughly sized to hold a `transfer_public`,
@@ -1699,13 +1700,14 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
 
         // A transaction in the ledger cannot be verified again, since its inputs are spent, so
         // answer from the ledger first.
-        if let Some(admission) = rest.transaction_in_ledger(&tx_id)? {
+        let is_proofless = tx.is_proofless();
+        if let Some(admission) = rest.transaction_in_ledger(&tx_id, is_proofless)? {
             return Ok(admission);
         }
 
         // Take a place in the verification queue before anything waits, so the broadcasts waiting for a global
         // state root or a verifier are bounded.
-        let queued = match tx.is_execute() || tx.is_builtin() {
+        let queued = match tx.is_execute() || is_proofless {
             true => rest.verification_slots.executions.reserve()?,
             false => rest.verification_slots.deploys.reserve()?,
         };
@@ -1728,15 +1730,11 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         check_transaction: bool,
         queued: QueuedVerification,
     ) -> Result<BroadcastResponse<N>, RestError> {
+        let is_proofless = tx.is_proofless();
         // Wait a little for a global state root this node does not know yet; the check fails without it.
-        let state_roots = [
-            tx.execution().map(|execution| execution.global_state_root()),
-            tx.fee_transition().map(|fee| fee.global_state_root()),
-            tx.builtin().map(|signed| signed.body.state_root),
-        ];
         let knows_state_roots = || -> anyhow::Result<bool> {
-            for root in state_roots.iter().flatten() {
-                if !self.ledger.contains_state_root(root)? {
+            for root in tx.global_state_roots() {
+                if !self.ledger.contains_state_root(&root)? {
                     return Ok(false);
                 }
             }
@@ -1757,15 +1755,15 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                 let verification_slot = queued.start().await?;
                 // Perform the check in a blocking task, handing the transaction back on success.
                 let ledger = self.ledger.clone();
-                let deployment_freeze = self.deployment_freeze.clone();
+                let admission_policy = self.admission_policy.clone();
                 tokio::task::spawn_blocking(move || {
                     // Hold the slot until the check finishes, even if the client disconnects.
                     let _verification_slot = verification_slot;
-                    // A freeze can pass while the broadcast waits for a global state root, a verification slot or
-                    // a thread, so read it again just before the check.
-                    check_unless_frozen(
-                        tx.is_deploy(),
-                        || deployment_freeze.policy(&ledger),
+                    // A vote can pass while the broadcast waits for a global state root, a verification slot or
+                    // a thread, so read the policy again just before the check.
+                    check_if_admissible(
+                        AdmissionClass::of(&tx),
+                        || admission_policy.policy(&ledger),
                         || {
                             #[cfg(feature = "metrics")]
                             let timer = metrics::TransactionCheckTimer::start("rest", &tx);
@@ -1781,7 +1779,8 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                                         }
                                     })
                                     .and_then(|()| ledger.vm().check_fee(&tx, None, false)),
-                                // The VM handles fee exemptions and native built-in fees in its full check.
+                                // The full check applies the VM's fee exemption, and checks the signature and the
+                                // call of a proof-less execution.
                                 None => ledger.check_transaction_basic(&tx, None, &mut rand::rng()),
                             };
                             #[cfg(feature = "metrics")]
@@ -1797,12 +1796,12 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
         };
         let tx = match checked {
             Ok(tx) => tx,
-            // A deployment refused because a freeze passed is a 422 whatever the sync status.
-            Err(err) if DeploymentsFrozen::is_in(&err) => return Err(err.into()),
+            // A transaction refused because a vote passed is a 422 whatever the sync status.
+            Err(err) if is_policy_refusal(&err) => return Err(err.into()),
             Err(err) => {
                 // A block may have taken the transaction while it waited; its inputs are then spent, and the check
                 // fails for that reason alone.
-                if let Some(response) = self.transaction_in_ledger(&tx_id)? {
+                if let Some(response) = self.transaction_in_ledger(&tx_id, is_proofless)? {
                     return Ok(response);
                 }
                 return match is_within_sync_leniency {
@@ -1817,11 +1816,9 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                 };
             }
         };
-        // A freeze can also pass during the check. Read it again before a validator admits the deployment, which
-        // then answers a refusal with a 422 too, or a client relays it.
-        if tx.is_deploy() {
-            check_deployment_not_frozen(self.deployment_freeze.policy(&self.ledger))?;
-        }
+        // A vote can also pass during the check. Read the policy again before a validator admits the
+        // transaction, which then answers a refusal with a 422 too, or a client relays it.
+        AdmissionClass::of(&tx).check(|| self.admission_policy.policy(&self.ledger))?;
 
         // Prepare the unconfirmed transaction message, reusing the serialized bytes.
         let message = Message::UnconfirmedTransaction(Box::new(UnconfirmedTransaction {
@@ -1845,7 +1842,7 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
                     TransactionAdmission::InLedger => {
                         // The transaction reached the ledger after the check above.
                         return self
-                            .transaction_in_ledger(&tx_id)?
+                            .transaction_in_ledger(&tx_id, is_proofless)?
                             .ok_or_else(|| anyhow!("Transaction '{tx_id}' left the ledger").into());
                     }
                     TransactionAdmission::PoolFull => {
@@ -1882,14 +1879,21 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
 
     /// Returns the broadcast response for a transaction that is already in the ledger: a 200 if it
     /// was accepted, or a 409 if it was rejected or aborted. Returns `None` if it is not in the ledger.
-    fn transaction_in_ledger(&self, tx_id: &N::TransactionID) -> Result<Option<BroadcastResponse<N>>, RestError> {
+    /// `is_proofless` is whether the transaction is a proof-less execution or a built-in.
+    fn transaction_in_ledger(
+        &self,
+        tx_id: &N::TransactionID,
+        is_proofless: bool,
+    ) -> Result<Option<BroadcastResponse<N>>, RestError> {
         // Look the ID up first, then classify it: the ID index also holds rejected and aborted IDs, so a block that
-        // commits between the two lookups cannot turn a rejection into an acceptance.
+        // commits between the lookups cannot turn a rejection into an acceptance. Once the ID is in the ledger, its
+        // confirmed transaction does not change.
         if !self.ledger.contains_transaction_id(tx_id)? {
             return Ok(None);
         }
         let block_store = self.ledger.vm().block_store();
-        if block_store.contains_rejected_or_aborted_transaction_id(tx_id)? {
+        let is_in_index = block_store.contains_rejected_or_aborted_transaction_id(tx_id)?;
+        if is_rejected_or_aborted(is_in_index, is_proofless, || block_store.get_confirmed_transaction(tx_id))? {
             let block_hash = block_store
                 .find_block_hash(tx_id)?
                 .ok_or_else(|| anyhow!("The block of transaction '{tx_id}' is missing"))?;
@@ -2324,10 +2328,56 @@ impl<N: Network, C: ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
     }
 }
 
+/// Returns `true` if the ledger, which holds the transaction, rejected or aborted it. `is_in_index` is whether the
+/// index of rejected and aborted IDs holds the ID of the transaction. That index holds each aborted transaction, and
+/// the ID of each rejected deployment or execution, whose confirmed transaction is a fee transaction of another ID.
+/// A rejected proof-less execution or built-in keeps its ID, so the index does not hold it: for one of these
+/// (`is_proofless`) that the index does not hold, `read_confirmed` reads its confirmed transaction, which tells. No
+/// other transaction is read.
+fn is_rejected_or_aborted<N: Network>(
+    is_in_index: bool,
+    is_proofless: bool,
+    read_confirmed: impl FnOnce() -> anyhow::Result<Option<ConfirmedTransaction<N>>>,
+) -> anyhow::Result<bool> {
+    if is_in_index || !is_proofless {
+        return Ok(is_in_index);
+    }
+    match read_confirmed()? {
+        Some(confirmed) => Ok(confirmed.is_rejected()),
+        None => Err(anyhow!("The confirmed transaction of a proof-less transaction in the ledger is missing")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use snarkvm::prelude::MainnetV0;
+
+    /// A proof-less execution that a block rejected keeps its ID, so the index of rejected and aborted IDs does not
+    /// hold it. Its confirmed transaction tells that it was rejected. The confirmed transaction of a transaction that
+    /// the index holds, or of one that is not a proof-less execution, is not read.
+    #[test]
+    fn a_rejected_proofless_execution_is_told_from_its_confirmed_transaction() {
+        let rng = &mut snarkvm::prelude::TestRng::default();
+        let proofless = snarkvm::ledger::test_helpers::sample_proofless_execution_transaction(rng);
+        let rejected =
+            || Ok(Some(ConfirmedTransaction::<MainnetV0>::RejectedProoflessExecution(0, proofless.clone(), vec![])));
+        let accepted =
+            || Ok(Some(ConfirmedTransaction::<MainnetV0>::AcceptedProoflessExecution(0, proofless.clone(), vec![])));
+        let unread = || -> anyhow::Result<Option<ConfirmedTransaction<MainnetV0>>> {
+            panic!("the confirmed transaction is read")
+        };
+
+        assert!(is_rejected_or_aborted(false, true, rejected).unwrap());
+        assert!(!is_rejected_or_aborted(false, true, accepted).unwrap());
+        // A rejected deployment or execution, or an aborted transaction, is in the index.
+        assert!(is_rejected_or_aborted(true, true, unread).unwrap());
+        assert!(is_rejected_or_aborted(true, false, unread).unwrap());
+        // An accepted deployment or execution is not in the index.
+        assert!(!is_rejected_or_aborted(false, false, unread).unwrap());
+        // A proof-less execution in the ledger has a confirmed transaction.
+        assert!(is_rejected_or_aborted::<MainnetV0>(false, true, || Ok(None)).is_err());
+    }
 
     #[test]
     fn history_compat_mapping_accepts_only_the_upstream_snapshots() {
@@ -2410,11 +2460,29 @@ mod route_error_tests {
 
     /// A deployment refused because deployments are frozen is answered with 422 when the error is
     /// converted, from verification or from the memory pool's admission, wherever it sits in the error
-    /// chain. Other failures stay 500.
+    /// chain. So is a transaction refused because proofs are disabled, with a code of its own. Other
+    /// failures stay 500.
     #[test]
-    fn frozen_deployment_refusals_map_to_unprocessable_entity() {
+    fn policy_refusals_map_to_unprocessable_entity() {
+        use snarkos_node_bft_ledger_service::AdmissionPolicy;
         use snarkvm::synthesizer::process::aleo_protocol_controls::FreezeWindow;
-        let frozen = || check_deployment_not_frozen(Some(FreezeWindow { start: 20, end: 30 })).unwrap_err();
+        let frozen = || {
+            AdmissionPolicy::deployments_frozen(FreezeWindow { start: 20, end: 30 })
+                .check(AdmissionClass::Deployment)
+                .unwrap_err()
+        };
+        let disabled = |class| {
+            AdmissionPolicy::proofs_disabled(FreezeWindow { start: 20, end: u32::MAX }).check(class).unwrap_err()
+        };
+
+        for class in [AdmissionClass::Deployment, AdmissionClass::Proof] {
+            let err = RestError::from(disabled(class));
+            assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(err.code(), Some(codes::PROOFS_DISABLED));
+            let err = RestError::from(disabled(class).context("Unable to admit the transaction"));
+            assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(err.code(), Some(codes::PROOFS_DISABLED));
+        }
 
         let err = RestError::from(frozen());
         assert_eq!(err, StatusCode::UNPROCESSABLE_ENTITY);

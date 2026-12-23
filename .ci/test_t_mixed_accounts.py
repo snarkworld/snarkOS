@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from test_t_staking import field, integer, require
-from test_t_transfers import balances, confirmed, mapping_key, request, verify_checkpoints, wait_for
+from test_t_transfers import credits_call, balances, confirmed, mapping_key, request, verify_checkpoints, wait_for
 
 
 CREDIT = 1_000_000
@@ -53,9 +53,10 @@ class MixedAccounts:
                      "--store-format", "string", *options)
             tx = json.loads(path.read_text())
         if command != "execute":
-            builtin = tx["builtin"]
-            require(builtin["body"]["signer"] == self.addresses[role]
-                    and builtin["authorization"][0] == TAGS[SCHEMES[role]], f"Wrong signer or scheme for {role}")
+            authorization = tx["proofless_execution"]["authorization"]
+            tag = authorization[66] if authorization[0] == 1 else authorization[0]
+            require(credits_call(tx)["signer"] == self.addresses[role]
+                    and tag == TAGS[SCHEMES[role]], f"Wrong signer or scheme for {role}")
         return tx
 
     def transfer(self, sender, recipient, amount):
@@ -67,8 +68,8 @@ class MixedAccounts:
                     and [i["value"] for i in transition["inputs"]] == [address, f"{amount}u64"], "Wrong legacy payment")
         else:
             tx = self.sign(sender, "transfer-public", "--recipient", address, "--amount", str(amount))
-            body = tx["builtin"]["body"]
-            require((body["recipient"], body["amount"]) == (address, amount), "Wrong built-in payment")
+            body = credits_call(tx)
+            require((body["recipient"], body["amount"]) == (address, amount), "Wrong proof-less payment")
         return tx
 
     def broadcast(self, tx):
@@ -87,7 +88,7 @@ class MixedAccounts:
             require(public_fee["function"] == "fee_public", "Expected a public fee")
             fee = sum(integer(i["value"], "u64") for i in public_fee["inputs"][:2])
         else:
-            body = tx["builtin"]["body"]
+            body = credits_call(tx)
             fee = body["base_fee"] + body["priority_fee"]
         self.expected[self.addresses[sender]] -= fee + debit
         if recipient is not None:

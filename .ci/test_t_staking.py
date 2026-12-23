@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import quote
 
-from test_t_transfers import confirmed, mapping_key, request, verify_checkpoints, wait_for
+from test_t_transfers import credits_call, confirmed, mapping_key, request, verify_checkpoints, wait_for
 
 
 CREDIT = 1_000_000
@@ -184,7 +184,7 @@ class Rehearsal:
                       "--store", str(path), "--store-format", "string"]
             self.cli(payer, "transfer-public" if transfer else "stake-public", *common, *args)
             signed = json.loads(path.read_text())
-        body = signed["builtin"]["body"]
+        body = credits_call(signed)
         require(body["function"] == function and body["signer"] == self.addresses[payer]
                 and body["priority_fee"] == priority_fee
                 and all(body[k] == v for k, v in fields.items()), f"CLI intent differs for {label}")
@@ -193,7 +193,7 @@ class Rehearsal:
                 f"Wrong broadcast ID for {label}")
         receipt = wait_for(tx_id, lambda: confirmed(self.api, tx_id), self.args.timeout)
         tx = receipt["transaction"]
-        require(tx["status"] == expected and tx["type"] == "builtin" and tx["transaction"] == signed,
+        require(tx["status"] == expected and tx["type"] == "proofless_execution" and tx["transaction"] == signed,
                 f"Unexpected receipt for {label} at height {receipt['block_height']}: {tx['status']}")
         if expected == "rejected":
             require([op["type"] for op in tx["finalize"]] == ["update_key_value"], f"Expected fee only for {label}")

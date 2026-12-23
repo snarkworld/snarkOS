@@ -14,12 +14,14 @@
 // limitations under the License.
 
 use crate::{
+    AdmissionClass,
+    AdmissionPolicy,
+    AdmissionPolicyCache,
     BeginLedgerUpdateError,
     CommitteeNotFound,
-    DeploymentFreezeCache,
     LedgerService,
     LedgerUpdateService,
-    check_unless_frozen,
+    check_if_admissible,
     deserialize_solution_strict,
     deserialize_transaction_strict,
     fmt_id,
@@ -59,7 +61,7 @@ use snarkvm::{
         consensus_config_value_by_version,
         transaction_compute_spend_in_microcredits,
     },
-    synthesizer::process::aleo_protocol_controls::FreezeWindow,
+    synthesizer::process::aleo_protocol_controls::ProtocolVote,
 };
 
 use anyhow::{anyhow, ensure};
@@ -86,7 +88,7 @@ impl<N: Network> PendingFee<N> {
     fn from_transaction(transaction: &Transaction<N>, round: u64) -> Result<Option<Self>> {
         use snarkvm::ledger::block::BuiltinAddress;
         let (payer, expires) = match transaction {
-            Transaction::Builtin(_, signed) => {
+            Transaction::Builtin(_, signed) | Transaction::ProoflessExecution(_, signed) => {
                 let payer = match signed.body.signer {
                     BuiltinAddress::Legacy(a) => ValidatorIdentity::Legacy(a),
                     BuiltinAddress::Transparent(a) => ValidatorIdentity::Transparent(a),
@@ -205,8 +207,8 @@ pub struct CoreLedgerService<N: Network, C: ConsensusStorage<N>> {
     stoppable: Arc<dyn Stoppable>,
     update_lock: Arc<Mutex<()>>,
     pending_fees: Mutex<PendingFees<N>>,
-    /// The deployment freeze policy, read at most once per block.
-    deployment_freeze: Arc<DeploymentFreezeCache<N>>,
+    /// The admission policy, read at most once per block.
+    admission_policy: Arc<AdmissionPolicyCache<N>>,
 }
 
 /// A transactional update to the ledger.
@@ -302,14 +304,14 @@ impl<N: Network, C: ConsensusStorage<N>> CoreLedgerService<N, C> {
             stoppable,
             update_lock: Default::default(),
             pending_fees: Default::default(),
-            deployment_freeze: Default::default(),
+            admission_policy: Default::default(),
         }
     }
 
-    /// Returns the deployment freeze policy cache. A node shares it with its REST server and router,
+    /// Returns the admission policy cache. A node shares it with its REST server and router,
     /// so the policy is read from the ledger at most once per block.
-    pub fn deployment_freeze(&self) -> &Arc<DeploymentFreezeCache<N>> {
-        &self.deployment_freeze
+    pub fn admission_policy_cache(&self) -> &Arc<AdmissionPolicyCache<N>> {
+        &self.admission_policy
     }
 
     /// Returns the deterministic dev committee for rounds at or after the hotswap start,
@@ -405,6 +407,11 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
     /// Returns the latest block height in the ledger.
     fn latest_block_height(&self) -> u32 {
         self.ledger.latest_height()
+    }
+
+    /// Returns the hash of the latest block in the ledger.
+    fn latest_block_hash(&self) -> N::BlockHash {
+        self.ledger.latest_hash()
     }
 
     /// Returns the authority-pruning watermark of the block store.
@@ -663,9 +670,14 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         }
     }
 
-    /// Returns the deployment freeze window, if deployments are frozen for the next block (node policy).
-    fn deployment_freeze_policy(&self) -> Option<FreezeWindow> {
-        self.deployment_freeze.policy(&self.ledger)
+    /// Returns the admission policy for the next block: the deployment freeze and the proof switch (node policy).
+    fn admission_policy(&self) -> AdmissionPolicy {
+        self.admission_policy.policy(&self.ledger)
+    }
+
+    /// Returns `true` if the protocol vote would pass in the next block, given the committed state.
+    fn check_protocol_vote(&self, vote: &ProtocolVote<N>) -> Result<bool> {
+        self.ledger.vm().check_protocol_vote(vote, self.ledger.latest_height().saturating_add(1))
     }
 
     /// Checks the given transaction is well-formed and unique.
@@ -680,19 +692,20 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         spawn_blocking!(ledger.check_transaction_basic(&transaction, None, &mut rand::rng()))
     }
 
-    /// Checks the fee of the given transaction, or the whole transaction if it has no fee, on a blocking
-    /// thread, and returns the transaction.
+    /// Checks the fee of the given transaction, or the whole transaction if it has no fee transition, on a
+    /// blocking thread, and returns the transaction.
     async fn check_fee(&self, transaction: Transaction<N>) -> Result<Transaction<N>> {
         let ledger = self.ledger.clone();
-        let deployment_freeze = self.deployment_freeze.clone();
+        let admission_policy = self.admission_policy.clone();
         spawn_blocking!({
-            // A freeze can pass while the admission waits for a fee check slot or a thread, so the freeze is read
+            // A vote can pass while the admission waits for a fee check slot or a thread, so the policy is read
             // again just before the check.
-            check_unless_frozen(
-                transaction.is_deploy(),
-                || deployment_freeze.policy(&ledger),
+            check_if_admissible(
+                AdmissionClass::of(&transaction),
+                || admission_policy.policy(&ledger),
                 || match transaction.fee_transition() {
-                    // A transaction without a fee is checked in full: the VM applies its own fee exemption.
+                    // A transaction without a fee transition is checked in full: the VM applies its own fee
+                    // exemption to an execution, and checks the signature and the call of a proof-less execution.
                     None => ledger.check_transaction_basic(&transaction, None, &mut rand::rng()),
                     Some(_) => ledger.vm().check_fee(&transaction, None, false),
                 },
@@ -706,21 +719,21 @@ impl<N: Network, C: ConsensusStorage<N>> LedgerService<N> for CoreLedgerService<
         self.ledger.contains_serial_number(serial_number)
     }
 
-    /// Checks a transaction that this node admits from its own memory pool. The deployment freeze is
-    /// read again inside the blocking task, just before the check, so a freeze that passes while the
-    /// task waits for a thread keeps the deployment from being verified.
+    /// Checks a transaction that this node admits from its own memory pool. The admission policy is
+    /// read again inside the blocking task, just before the check, so a vote that passes while the
+    /// task waits for a thread keeps the transaction from being verified.
     async fn check_transaction_for_admission(
         &self,
         transaction_id: N::TransactionID,
         transaction: Transaction<N>,
     ) -> Result<()> {
         check_transaction_id_and_kind(transaction_id, &transaction)?;
-        // Check the transaction is well-formed, unless it is a deployment and deployments are frozen.
+        // Check the transaction is well-formed, unless the admission policy turns it away.
         let ledger = self.ledger.clone();
-        let deployment_freeze = self.deployment_freeze.clone();
-        spawn_blocking!(check_unless_frozen(
-            transaction.is_deploy(),
-            || deployment_freeze.policy(&ledger),
+        let admission_policy = self.admission_policy.clone();
+        spawn_blocking!(check_if_admissible(
+            AdmissionClass::of(&transaction),
+            || admission_policy.policy(&ledger),
             || ledger.check_transaction_basic(&transaction, None, &mut rand::rng()),
         ))
     }
@@ -856,7 +869,7 @@ mod reservation_tests {
     #[test]
     fn public_fee_extraction() -> Result<()> {
         use snarkvm::ledger::{
-            block::{BuiltinAction, BuiltinAddress, BuiltinBody, SignedBuiltin},
+            block::{BuiltinAddress, IntentAction, IntentBody, SignedIntent},
             test_helpers::{sample_deployment_transaction, sample_execution_transaction_with_fee},
         };
         let rng = &mut TestRng::fixed(67);
@@ -878,7 +891,7 @@ mod reservation_tests {
         }
         let key = MlDsa65SigningKey::from_seed(&[69; 32]);
         let address = TAddress::from_ml_dsa_65_public_key(&key.public_key())?;
-        let body = BuiltinBody::<N> {
+        let body = IntentBody::<N> {
             network: N::ID,
             genesis: Field::<N>::from_u64(1).into(),
             state_root: Field::<N>::from_u64(2).into(),
@@ -887,13 +900,14 @@ mod reservation_tests {
             priority_fee: 7,
             salt: [11; 32],
             signer: BuiltinAddress::Transparent(address),
-            action: BuiltinAction::Transfer {
-                recipient: BuiltinAddress::Legacy(snarkvm::prelude::Address::rand(rng)),
-                amount: 12345,
-            },
+            action: IntentAction::transfer_public(BuiltinAddress::Legacy(snarkvm::prelude::Address::rand(rng)), 12345),
         };
-        let tx = Transaction::from_builtin(SignedBuiltin::sign_ml_dsa_65(body, &key)?)?;
-        let pending = PendingFee::from_transaction(&tx, 8)?.ok_or_else(|| anyhow!("Expected a built-in fee"))?;
+        let tx = Transaction::from_intent(SignedIntent::sign_ml_dsa_65(body, &key)?)?;
+        assert!(tx.is_proofless_execution());
+        let pending = PendingFee::from_transaction(&tx, 8)?.ok_or_else(|| anyhow!("Expected a transfer fee"))?;
+        let vote = snarkvm::ledger::test_helpers::sample_builtin_transaction(rng);
+        let vote_fee = PendingFee::from_transaction(&vote, 8)?.ok_or_else(|| anyhow!("Expected a vote fee"))?;
+        assert_eq!((vote_fee.id, vote_fee.amount), (vote.id(), *vote.fee_amount()?));
         assert_eq!(pending.payer, ValidatorIdentity::Transparent(address));
         assert_eq!((pending.id, pending.amount, pending.expires, pending.round), (tx.id(), 10007, 123, 8));
         Ok(())

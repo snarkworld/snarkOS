@@ -32,12 +32,7 @@ mod routes;
 
 mod version;
 
-use snarkos_node_bft_ledger_service::{
-    DeploymentFreezeCache,
-    DeploymentsFrozen,
-    check_deployment_not_frozen,
-    check_unless_frozen,
-};
+use snarkos_node_bft_ledger_service::{AdmissionClass, AdmissionPolicyCache, check_if_admissible, is_policy_refusal};
 use snarkos_node_cdn::CdnBlockSync;
 use snarkos_node_consensus::Consensus;
 use snarkos_node_router::{
@@ -280,7 +275,7 @@ pub struct Rest<N: Network, C: ConsensusStorage<N>, R: Routing<N>> {
     /// The upstream for the routes of the removed `history` feature, if `--history-compat-mode` is set.
     history_compat: Option<Arc<HistoryCompat>>,
     /// The deployment freeze policy, read at most once per block.
-    deployment_freeze: Arc<DeploymentFreezeCache<N>>,
+    admission_policy: Arc<AdmissionPolicyCache<N>>,
 }
 
 impl<N: Network, C: 'static + ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> {
@@ -296,7 +291,7 @@ impl<N: Network, C: 'static + ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> 
         cdn_sync: Option<Arc<CdnBlockSync>>,
         block_sync: Arc<BlockSync<N>>,
         rest_verification_limits: RestVerificationLimits,
-        deployment_freeze: Arc<DeploymentFreezeCache<N>>,
+        admission_policy: Arc<AdmissionPolicyCache<N>>,
     ) -> Result<Self> {
         let rest_verification_limits = RestVerificationLimits::new::<N, C>(
             rest_verification_limits.num_verifying_deploys,
@@ -321,7 +316,7 @@ impl<N: Network, C: 'static + ConsensusStorage<N>, R: Routing<N>> Rest<N, C, R> 
             block_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(BLOCK_CACHE_SIZE).unwrap()))),
             programs_summary: Default::default(),
             history_compat,
-            deployment_freeze,
+            admission_policy,
         };
         // Spawn the server.
         server.spawn_server(rest_ip, rest_rps).await?;
@@ -857,7 +852,7 @@ mod tests {
 #[cfg(test)]
 mod route_tests {
     use super::*;
-    use snarkos_node_bft_ledger_service::MockLedgerService;
+    use snarkos_node_bft_ledger_service::{AdmissionPolicy, MockLedgerService};
     use snarkos_node_network::ConnectionMode;
     use snarkos_node_router::{
         Outbound,
@@ -868,9 +863,13 @@ mod route_tests {
             block::{Execution, Header, Transaction, Transactions},
             committee::test_helpers::sample_committee,
             store::{StorageMode, helpers::memory::ConsensusMemory},
-            test_helpers::sample_genesis_committee,
+            test_helpers::{
+                sample_genesis_committee,
+                sample_proofless_execution_transaction_of,
+                sample_transfer_public_call,
+            },
         },
-        prelude::{Address, Identifier, MainnetV0, Plaintext, PrivateKey, Program, Value},
+        prelude::{Address, Identifier, MainnetV0, Plaintext, PrivateKey, Program, Uniform, Value},
         synthesizer::{
             process::aleo_protocol_controls::{FreezeWindow, PROTOCOL_CONTROLS_PROGRAM_ID},
             program::FinalizeStoreTrait,
@@ -890,6 +889,15 @@ mod route_tests {
     /// succession is never the thing that trips it.
     const TEST_RPS: u32 = 1_000;
 
+    /// The genesis coinbase and proof targets depend on the network build.
+    fn test_genesis() -> snarkvm::ledger::Block<CurrentNetwork> {
+        if cfg!(feature = "dev-network") {
+            snarkvm::ledger::test_helpers::sample_genesis_block(&mut TestRng::default())
+        } else {
+            sample_genesis_block::<CurrentNetwork>()
+        }
+    }
+
     /// Builds a `Rest` over an in-memory ledger containing only the genesis block.
     ///
     /// This constructs the struct directly rather than calling `Rest::start`, which would bind a
@@ -900,10 +908,7 @@ mod route_tests {
         // which panics if called from an async context. Production always drives these from a
         // blocking task, so do the same here.
         let ledger = tokio::task::spawn_blocking(|| {
-            Ledger::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>::load(
-                sample_genesis_block::<CurrentNetwork>(),
-                StorageMode::new_test(None),
-            )
+            Ledger::<CurrentNetwork, ConsensusMemory<CurrentNetwork>>::load(test_genesis(), StorageMode::new_test(None))
         })
         .await
         .expect("the ledger task panicked")
@@ -933,7 +938,7 @@ mod route_tests {
             block_cache: Arc::new(Mutex::new(LruCache::new(NonZeroUsize::new(BLOCK_CACHE_SIZE).unwrap()))),
             programs_summary: Default::default(),
             history_compat: None,
-            deployment_freeze: Default::default(),
+            admission_policy: Default::default(),
         }
     }
 
@@ -977,6 +982,50 @@ mod route_tests {
         (status, String::from_utf8_lossy(&body).to_string())
     }
 
+    const FREEZE: FreezeWindow = FreezeWindow { start: 20, end: 30 };
+    const DISABLED: FreezeWindow = FreezeWindow { start: 20, end: u32::MAX };
+
+    /// While proofs are disabled, the broadcast route refuses a deployment, an execution and a fee
+    /// transaction at once, with a code of its own. After an enable, the policy no longer refuses them.
+    #[tokio::test]
+    async fn transaction_broadcast_refuses_proof_carrying_transactions_while_proofs_are_disabled() {
+        use snarkvm::ledger::test_helpers::{
+            sample_deployment_transaction,
+            sample_execution_transaction_with_fee,
+            sample_fee_public_transaction,
+        };
+        let rest = sample_rest().await;
+        let rng = &mut TestRng::default();
+        let transactions = [
+            sample_deployment_transaction(2, 0, false, true, rng),
+            sample_execution_transaction_with_fee(true, rng, 0),
+            sample_fee_public_transaction(rng),
+        ];
+
+        // The refusal comes before the route takes a verification lane or waits for a global state root.
+        let disabled = AdmissionPolicy::proofs_disabled(DISABLED);
+        let disabled_and_frozen = AdmissionPolicy { deployments: Some(FREEZE), proofs: Some(DISABLED), votes: None };
+        for policy in [disabled, disabled_and_frozen] {
+            rest.admission_policy.set_policy_at(rest.ledger.latest_hash(), policy);
+            for transaction in &transactions {
+                let started = std::time::Instant::now();
+                let (status, body) = post_json(&rest, "/transaction/broadcast", transaction).await;
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+                assert_eq!(error_code(&body).as_deref(), Some(codes::PROOFS_DISABLED), "{body}");
+                assert!(body.contains("Proofs are disabled"), "{body}");
+                assert!(started.elapsed() < routes::STATE_ROOT_WAIT, "the route waited for a global state root");
+            }
+        }
+
+        // After an enable, the policy no longer refuses them. This ledger doesn't know the samples' global
+        // state root, so the route then refuses them for that reason.
+        rest.admission_policy.set_policy_at(rest.ledger.latest_hash(), AdmissionPolicy::default());
+        for transaction in &transactions {
+            let (_, body) = post_json(&rest, "/transaction/broadcast", transaction).await;
+            assert_ne!(error_code(&body).as_deref(), Some(codes::PROOFS_DISABLED), "{body}");
+        }
+    }
+
     #[tokio::test]
     async fn transaction_broadcast_refuses_deployments_while_frozen() {
         let rest = sample_rest().await;
@@ -985,7 +1034,7 @@ mod route_tests {
 
         // During a freeze, a deployment is refused at once, before the route waits for its global state root,
         // with the end height and its own code.
-        rest.deployment_freeze.set_policy_at(rest.ledger.latest_hash(), Some(FreezeWindow { start: 20, end: 30 }));
+        rest.admission_policy.set_policy_at(rest.ledger.latest_hash(), AdmissionPolicy::deployments_frozen(FREEZE));
         let (status, body) = post_json(&rest, "/transaction/broadcast", &deployment).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(error_code(&body).as_deref(), Some(codes::DEPLOYMENTS_FROZEN), "{body}");
@@ -993,10 +1042,41 @@ mod route_tests {
 
         // After a thaw or expiry, the freeze no longer refuses it. This ledger doesn't know the sample's global
         // state root, so the route then refuses it as invalid, after waiting for that root.
-        rest.deployment_freeze.set_policy_at(rest.ledger.latest_hash(), None);
+        rest.admission_policy.set_policy_at(rest.ledger.latest_hash(), AdmissionPolicy::default());
         let (status, body) = post_json(&rest, "/transaction/broadcast", &deployment).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+    }
+
+    /// A proof-less execution takes the executions' verification lane and is checked in full. Before `V25`
+    /// the VM refuses it; this ledger is at its genesis block, which is before `V25` on every network.
+    #[tokio::test]
+    async fn transaction_broadcast_checks_a_proofless_execution_in_full() {
+        let rest = sample_rest().await;
+        let rng = &mut TestRng::default();
+        let call = sample_transfer_public_call(Uniform::rand(rng), 1);
+        let proofless = sample_proofless_execution_transaction_of(
+            rest.ledger.latest_hash(),
+            rest.ledger.latest_state_root(),
+            call,
+            rng,
+        );
+
+        // Neither a deployment freeze nor disabled proofs refuse it.
+        rest.admission_policy.set_policy_at(rest.ledger.latest_hash(), AdmissionPolicy {
+            deployments: Some(FREEZE),
+            proofs: Some(DISABLED),
+            votes: None,
+        });
+        let executions_queued = rest.verification_slots.executions.queued.available_permits();
+        let deploys_queued = rest.verification_slots.deploys.queued.available_permits();
+        let (status, body) = post_json(&rest, "/transaction/broadcast", &proofless).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(error_code(&body).as_deref(), Some(codes::INVALID_TRANSACTION), "{body}");
+        assert!(body.contains("Signed intents are inactive at height 1"), "{body}");
+        // The lanes are given back.
+        assert_eq!(rest.verification_slots.executions.queued.available_permits(), executions_queued);
+        assert_eq!(rest.verification_slots.deploys.queued.available_permits(), deploys_queued);
     }
 
     #[tokio::test]
@@ -1056,7 +1136,7 @@ mod route_tests {
         assert_eq!(status, StatusCode::OK);
 
         let hashes: Vec<<CurrentNetwork as Network>::BlockHash> = serde_json::from_str(&body).unwrap();
-        assert_eq!(hashes, vec![sample_genesis_block::<CurrentNetwork>().hash()]);
+        assert_eq!(hashes, vec![test_genesis().hash()]);
     }
 
     #[tokio::test]
@@ -1067,7 +1147,7 @@ mod route_tests {
         assert_eq!(status, StatusCode::OK);
 
         let headers: Vec<Header<CurrentNetwork>> = serde_json::from_str(&body).unwrap();
-        assert_eq!(headers, vec![*sample_genesis_block::<CurrentNetwork>().header()]);
+        assert_eq!(headers, vec![*test_genesis().header()]);
     }
 
     #[tokio::test]
@@ -1094,7 +1174,7 @@ mod route_tests {
         // confirms the bootstrap deployments, so this is a real payload rather than an empty one.
         let per_block: Vec<Transactions<CurrentNetwork>> = serde_json::from_str(&body).unwrap();
         assert_eq!(per_block.len(), 1);
-        assert_eq!(per_block[0], *sample_genesis_block::<CurrentNetwork>().transactions());
+        assert_eq!(per_block[0], *test_genesis().transactions());
         assert!(!per_block[0].is_empty(), "genesis should confirm transactions");
     }
 
@@ -1594,7 +1674,7 @@ mod route_tests {
         let (status, body) = get_versioned(&rest, "/v2/mainnet/block/hash/latest").await;
         assert_eq!(status, StatusCode::OK);
         let hash: <CurrentNetwork as Network>::BlockHash = serde_json::from_str(&body).unwrap();
-        assert_eq!(hash, sample_genesis_block::<CurrentNetwork>().hash());
+        assert_eq!(hash, test_genesis().hash());
     }
 
     #[tokio::test]
@@ -1606,7 +1686,7 @@ mod route_tests {
         assert_eq!(status, StatusCode::OK);
 
         let hash: <CurrentNetwork as Network>::BlockHash = serde_json::from_str(&body).unwrap();
-        assert_eq!(hash, sample_genesis_block::<CurrentNetwork>().hash());
+        assert_eq!(hash, test_genesis().hash());
     }
 
     /// Returns a test ledger and the key its genesis funds, since the mainnet genesis funds no key
@@ -1740,7 +1820,7 @@ mod route_tests {
     /// Returns a transaction that is not in the genesis ledger and whose proof cannot verify: the transitions
     /// of two genesis transactions under one proof.
     fn sample_unverifiable_transaction() -> Transaction<CurrentNetwork> {
-        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let genesis = test_genesis();
         let mut executions = genesis.transactions().iter().filter_map(|confirmed| match confirmed.transaction() {
             Transaction::Execute(_, _, execution, _) => Some(execution.clone()),
             _ => None,
@@ -1754,7 +1834,7 @@ mod route_tests {
 
     /// Returns the transitions of a genesis execution under a global state root that the ledger does not contain.
     fn sample_transaction_with_unknown_state_root() -> Transaction<CurrentNetwork> {
-        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let genesis = test_genesis();
         let execution = genesis
             .transactions()
             .iter()
@@ -1772,7 +1852,7 @@ mod route_tests {
     #[tokio::test]
     async fn broadcasting_an_accepted_transaction_is_an_idempotent_success() {
         let rest = sample_rest().await;
-        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let genesis = test_genesis();
         let transaction = genesis.transactions().iter().next().unwrap().transaction().clone();
 
         // `check_transaction=false` is ignored, so it gets the same answer.
@@ -1886,6 +1966,57 @@ mod route_tests {
         assert_eq!(headers.get(routes::ADMISSION).unwrap(), "in_ledger");
     }
 
+    /// A resend of a transaction that a block rejected or aborted is a conflict: a rejected execution gets
+    /// `already_rejected`, and an aborted one `already_aborted`. A resend of an accepted one is answered from the
+    /// ledger.
+    #[tokio::test]
+    async fn broadcasting_a_rejected_or_aborted_transaction_is_a_conflict() {
+        use snarkvm::prelude::{Address, Identifier, Literal, Plaintext, ProgramID, U64, Value};
+
+        let (ledger, private_key) = funded_ledger().await;
+        let rest = sample_rest_with(ledger.clone()).await;
+        let [accepted, rejected, aborted] = {
+            let ledger = ledger.clone();
+            tokio::task::spawn_blocking(move || {
+                let rng = &mut TestRng::default();
+                let payer = Address::try_from(&private_key).unwrap();
+                let recipient = Address::try_from(PrivateKey::<CurrentNetwork>::new(rng).unwrap()).unwrap();
+                let credits = ProgramID::<CurrentNetwork>::from_str("credits.aleo").unwrap();
+                let account = Identifier::<CurrentNetwork>::from_str("account").unwrap();
+                let key = Plaintext::<CurrentNetwork>::from_str(&payer.to_string()).unwrap();
+                let balance = match ledger.vm().finalize_store().get_value_confirmed(credits, account, &key).unwrap() {
+                    Some(Value::Plaintext(Plaintext::Literal(Literal::U64(balance), _))) => *balance,
+                    other => panic!("the payer has no public balance: {other:?}"),
+                };
+                let mut transfer = |amount: u64, priority_fee: u64| {
+                    let inputs =
+                        [Value::from(Literal::Address(recipient)), Value::from(Literal::U64(U64::new(amount)))];
+                    let locator = ("credits.aleo", "transfer_public");
+                    ledger
+                        .vm()
+                        .execute(&private_key, locator, inputs.into_iter(), None, priority_fee, None, rng)
+                        .unwrap()
+                };
+                // A transfer of more than the balance fails in its finalize, so the block rejects it and charges its
+                // fee. A fee of more than the balance cannot be paid, so the block aborts its transaction.
+                [transfer(1, 0), transfer(balance + 1, 0), transfer(1, balance + 1)]
+            })
+            .await
+            .expect("the ledger task panicked")
+        };
+        advance(&ledger, &private_key, vec![accepted.clone(), rejected.clone(), aborted.clone()]).await;
+
+        let (status, headers, body) = broadcast(&rest, "", serde_json::to_string(&accepted).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(headers.get(routes::ADMISSION).unwrap(), "in_ledger");
+        for (transaction, code) in [(&rejected, codes::ALREADY_REJECTED), (&aborted, codes::ALREADY_ABORTED)] {
+            let (status, headers, body) = broadcast(&rest, "", serde_json::to_string(transaction).unwrap()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(error_code(&body).as_deref(), Some(code), "{body}");
+            assert!(headers.get(routes::ADMISSION).is_none());
+        }
+    }
+
     #[tokio::test]
     async fn a_broadcast_runs_to_the_end_after_its_client_disconnects() {
         let rest = sample_rest().await;
@@ -1970,7 +2101,7 @@ mod route_tests {
     #[tokio::test]
     async fn a_client_with_no_peers_reaches_none() {
         let rest = sample_rest().await;
-        let genesis = sample_genesis_block::<CurrentNetwork>();
+        let genesis = test_genesis();
         let transaction = genesis.transactions().iter().next().unwrap().transaction().clone();
         let message = Message::UnconfirmedTransaction(Box::new(UnconfirmedTransaction {
             transaction_id: transaction.id(),

@@ -213,13 +213,13 @@ mod tests {
             },
             ledger::{
                 block::{
-                    BuiltinAction,
                     BuiltinAddress,
-                    BuiltinBody,
+                    IntentAction,
+                    IntentBody,
                     ProofSwitchVote,
                     ProofSystem,
                     ProtocolVote,
-                    SignedBuiltin,
+                    SignedIntent,
                 },
                 narwhal::{Data, Transmission, TransmissionID},
             },
@@ -243,7 +243,7 @@ mod tests {
         }
         let payload = ProtocolVote::<CurrentNetwork>::new(vote, entries)?;
         assert!(payload.verify_signatures()?);
-        let mut body = BuiltinBody {
+        let mut body = IntentBody {
             network: CurrentNetwork::ID,
             genesis: Field::<CurrentNetwork>::from_u64(1).into(),
             state_root: Field::<CurrentNetwork>::from_u64(2).into(),
@@ -252,11 +252,11 @@ mod tests {
             base_fee: 0,
             priority_fee: 0,
             signer: BuiltinAddress::Legacy(Address::try_from(&payer)?),
-            action: BuiltinAction::ProtocolVote(Box::new(payload)),
+            action: IntentAction::ProtocolVote(Box::new(payload)),
         };
         body.base_fee = body.minimum_base_fee()?;
         assert_eq!(body.to_bytes_le()?.len(), 345_258);
-        let tx = Transaction::from_builtin(SignedBuiltin::sign_legacy(body, &payer, rng)?)?;
+        let tx = Transaction::from_intent(SignedIntent::sign_legacy(body, &payer, rng)?)?;
         let wire = tx.to_bytes_le()?;
         assert_eq!(wire.len(), 345_453);
         assert!(wire.len() <= CurrentNetwork::LATEST_MAX_TRANSACTION_SIZE());
@@ -290,7 +290,7 @@ mod tests {
             bail!("Expected a built-in transaction");
         };
         signed.verify()?;
-        let BuiltinAction::ProtocolVote(vote) = &signed.body.action else { bail!("Expected a protocol vote") };
+        let IntentAction::ProtocolVote(vote) = &signed.body.action else { bail!("Expected a protocol vote") };
         assert!(vote.verify_signatures()?);
         eprintln!(
             "64 ML-DSA-65 entries, {} transaction bytes, {router_size} router bytes, {bft_size} BFT bytes",

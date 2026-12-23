@@ -159,7 +159,7 @@ class Handoff:
             require([op["type"] for op in receipt["transaction"]["finalize"]] == ["update_key_value"],
                     f"{label} must charge only the fee")
         self.report["calls"][label] = {"id": txid, "height": receipt["block_height"], "hash": receipt["block_hash"],
-                                       "status": expected, "fee": tx.get("builtin", {}).get("body", {}).get("base_fee")}
+                                       "status": expected, "fee": tx.get("proofless_execution", {}).get("body", {}).get("base_fee")}
         self.receipts[txid] = receipt
         print(label, receipt["block_height"], flush=True)
         self.save()

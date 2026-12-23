@@ -11,7 +11,7 @@
 
 ## Transparent public transfers on a local devnet
 
-Cargo pins the matching [snarkVM revision](https://github.com/snarkworld/snarkVM/commit/17da469f3502925ca71960a9d1b83fa4cf3df76a) for this development network. The validator wire format requires matching builds on every development node.
+Cargo pins the matching [snarkVM revision](https://github.com/snarkworld/snarkVM/commit/ed82b028462bfc1b53c34ae0f8fddc9ab9e69a7f) for this development network. The validator wire format requires matching builds on every development node.
 
 Derive fresh prototype identities for this build. For public-only accounts, `--public-tag` selects a 64-byte tag encoded as 128 hex digits. The default tag is zero. Use the same tag for derivation, payments, staking and `--dev-validator-public-tag` on validator restart. Keep nondefault tags with your backup. A public tag and a receiving address are mutually exclusive.
 
@@ -19,7 +19,9 @@ Supply the same public long address file to `--receiving-address-file` when sign
 
 Build with `cargo build --locked --features dev-network` and start a disposable network-1 ledger from genesis. The default V25 activation height is 28. Use `snarkos developer derive-public-address` to derive a legacy, P-521 or ML-DSA-65 address from a key file. Use `snarkos developer transfer-public` to sign and submit a payment.
 
-The signed payment action is `transfer_public` for both legacy and short addresses. V25 enables payments in all four directions, staking, delegation and protocol votes together. All balances and staking positions use the shared `credits.aleo` mappings. General public program calls, private settlement for new identities and identity-signed deployments are inactive. This build does not support USDCx transfers by short identities.
+Public payments and staking use `proofless_execution` (variant 4). A signed call identifies `credits.aleo`, edition 0, the function and its ordered plaintext inputs. For example, a payment calls `transfer_public` with the recipient address and a `u64` amount. The VM evaluates the function and runs its finalize. The only `builtin` (variant 3) is `protocol_vote`. Start a fresh development ledger for this format. The VM uses the provisional ARC-54 personalization `Aleo_Sig_PubCall` for identity-signed calls. V25 enables payments in all four directions, staking, delegation and protocol votes together. All balances and staking positions use the shared `credits.aleo` mappings. General public program calls, private settlement for new identities and identity-signed deployments are inactive. This build does not support USDCx transfers by short identities.
+
+The staking commands are `developer bond-validator`, `bond-public`, `unbond-public`, `claim-unbond-public` and `set-validator-state --open|--closed`. The grouped `developer stake-public` form remains available. You can set an absolute expiry with `--expires-at` or a lifetime with `--expires-in` (default 300 blocks). The CLI evaluates public calls locally and checks the signer’s balance. A transfer saved with `--store` can be prepared before funding.
 
 A validator changing identities must unbond, wait for maturity, claim and register again. Each delegator must also unbond and delegate again. Use a separate validator key for each network. Validator proposals, endorsements and peer handshakes carry a full signature with the public key and receiving commitment. A receiver verifies that these produce the claimed identity and checks the committee for the relevant round.
 
@@ -45,9 +47,9 @@ switch submit --payload "$payload" --signatures votes.txt --endpoint "$node" \
   --scheme p521 --private-key-file payer.key --broadcast --wait
 ```
 
-The tally counts each current validator once and reports invalid entries. Submission selects up to 64 verified signers by stake and requires quorum. The payer can be a separate funded account. A passing disable freezes Varuna proofs and deployments from the next block. Built-in payments and voting remain available. To re-enable proofs, create a fresh payload with `--action enable` and gather fresh signatures into a new file. For a deployment-only vote, use `--action freeze` or `--action thaw`. These use the deployment control nonce. A new freeze starts 60 blocks after approval and ends 201,600 blocks after approval.
+The tally counts each current validator once and reports invalid entries. Submission selects up to 64 verified signers by stake and requires quorum. The payer can be a separate funded account. A passing disable freezes Varuna proofs and deployments from the next block. Proof-less payments, staking and voting remain available. Nodes decline proved transactions at REST and gossip admission while proofs are disabled. To re-enable proofs, create a fresh payload with `--action enable` and gather fresh signatures into a new file. For a deployment-only vote, use `snarkos developer deployment-freeze payload --action freeze --duration 28800` or `--action thaw`. Use the literal from that output with `deployment-freeze sign`, `tally` and `submit`. From the first V25 candidate, submit with a payer key file and a public fee. Earlier submissions use the ARC-48 execution. The deployment control has a separate nonce. A new freeze starts 60 blocks after approval and ends after the chosen duration of 61 through 201,600 blocks from approval.
 
-Legacy voters sign the five fields of the typed literal. A short identity signs the function tag (12) and the 16 little-endian vote bytes under `Aleo_Sig_VoteMsg`. Regenerate identity signatures collected with the field-based prototype. The fee payer signs the complete body, including the count and signatures.
+Legacy voters sign the fields of the typed literal. A short identity signs the function tag (12) and the little-endian vote bytes (16 for the proof switch or 20 for the deployment freeze) under `Aleo_Sig_VoteMsg`. Regenerate identity signatures collected with the field-based prototype. The fee payer signs the complete body, including the count and signatures.
 
 ### Rehearsing a validator change
 

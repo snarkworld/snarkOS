@@ -13,7 +13,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{DEFAULT_ENDPOINT, Developer, Execute, ExecuteOptions};
+use super::{
+    DEFAULT_ENDPOINT,
+    Developer,
+    Execute,
+    ExecuteOptions,
+    proof_switch::freeze_tally,
+    transfer_public::{IntentOptions, KeyDetails, KeyFile},
+};
 use crate::commands::aleo_literal_to_fields;
 
 use snarkvm::{
@@ -114,6 +121,13 @@ enum DeploymentFreezeCommand {
         #[clap(flatten)]
         endpoint: EndpointArgs,
     },
+    /// Sign the exact freeze payload offline and print a validator address and signature.
+    Sign {
+        #[clap(long)]
+        payload: String,
+        #[clap(flatten)]
+        key: KeyFile,
+    },
     /// Check collected signatures against the latest committee, and sum their stake. Sends nothing.
     Tally {
         #[clap(flatten)]
@@ -127,6 +141,8 @@ enum DeploymentFreezeCommand {
         votes: VoteArgs,
         #[clap(flatten)]
         options: Box<ExecuteOptions>,
+        #[clap(flatten)]
+        details: KeyDetails,
     },
 }
 
@@ -138,10 +154,26 @@ impl DeploymentFreeze {
             DeploymentFreezeCommand::Payload { action, duration, expires_in, endpoint } => {
                 payload::<N>(&endpoint.endpoint, action, duration, expires_in)
             }
+            DeploymentFreezeCommand::Sign { payload, key } => key.sign_vote::<N>(&parse_vote::<N>(&payload)?.into()),
             DeploymentFreezeCommand::Tally { votes, endpoint } => {
+                if uses_vote_transaction::<N>(&endpoint.endpoint)? {
+                    let (height, tally) = freeze_tally::<N>(
+                        endpoint.endpoint.parse()?,
+                        parse_vote::<N>(&votes.payload)?,
+                        &votes.signatures,
+                    )?;
+                    return Ok(tally.report(height));
+                }
                 Ok(tally_from_node::<N>(&endpoint.endpoint, &votes)?.report())
             }
-            DeploymentFreezeCommand::Submit { votes, options } => {
+            DeploymentFreezeCommand::Submit { votes, options, details } => {
+                if uses_vote_transaction::<N>(&options.endpoint)? {
+                    let payer = IntentOptions::from_freeze_options(&options, details)?;
+                    let (height, tally) =
+                        freeze_tally::<N>(payer.endpoint.clone(), parse_vote::<N>(&votes.payload)?, &votes.signatures)?;
+                    return tally.submit(height, payer, None);
+                }
+                ensure!(details.is_legacy(), "Before V25, the freeze vote requires a legacy payer");
                 ensure_submissions_accepted::<N>(&options.endpoint)?;
                 let tally = tally_from_node::<N>(&options.endpoint, &votes)?;
                 let report = tally.report();
@@ -339,6 +371,7 @@ fn payload_instructions(literal: &str, network: u16) -> String {
         format!(
             "  snarkos account sign --network {network} --private-key-file <validator key file> --message '{literal}'"
         ),
+        format!("  snarkos developer deployment-freeze sign --network {network} --scheme <scheme> --private-key-file <validator key file> --payload '{literal}'"),
         "and returns one line: `<validator address> <signature>`.".to_string(),
     ]
     .join("\n")
@@ -380,6 +413,13 @@ fn activation<N: Network>() -> String {
         }
         _ => format!("{DEPLOYMENT_FREEZE_CONSENSUS_VERSION:?}, once it is scheduled"),
     }
+}
+
+/// The first V25 candidate accepts a built-in vote even when the tip is still V24.
+fn uses_vote_transaction<N: Network>(endpoint: &str) -> Result<bool> {
+    let height = fetch_height::<N>(&endpoint_uri::<N>(endpoint)?)?;
+    let candidate = height.checked_add(1).context("No next block")?;
+    Ok(N::CONSENSUS_VERSION(candidate)? >= snarkvm::prelude::ConsensusVersion::V25)
 }
 
 /// Fails unless the network accepts a submission now. The program is built in, but nodes accept

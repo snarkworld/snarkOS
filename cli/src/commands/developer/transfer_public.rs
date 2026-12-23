@@ -16,15 +16,39 @@
 use super::{Developer, StoreFormat};
 use crate::helpers::args::prepare_endpoint;
 use snarkvm::{
+    circuit::{Aleo, AleoTestnetV0, AleoV0},
     console::account::{KemBinding, ZAddress, ZSigningKey},
-    ledger::block::{BuiltinAction, BuiltinAddress, BuiltinBody, BuiltinScheme, ProofSwitchVote, SignedBuiltin},
-    prelude::{Address, MlDsa65SigningKey, Network, P521SigningKey, PrivateKey, TAddress, Transaction},
+    ledger::block::{
+        BuiltinAddress,
+        BuiltinScheme,
+        IntentAction,
+        IntentBody,
+        ProoflessCall,
+        ProoflessFunction,
+        ProtocolVoteMessage,
+        SignedIntent,
+    },
+    prelude::{
+        Address,
+        Literal,
+        MainnetV0,
+        MlDsa65SigningKey,
+        Network,
+        P521SigningKey,
+        Plaintext,
+        PrivateKey,
+        Process,
+        TAddress,
+        TestnetV0,
+        Transaction,
+    },
+    synthesizer::program::StackTrait,
 };
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use rand::{CryptoRng, Rng, RngExt};
-use std::{fs, path::PathBuf};
+use std::{any::Any, fs, path::PathBuf};
 use ureq::http::Uri;
 use zeroize::Zeroizing;
 
@@ -43,6 +67,12 @@ pub(super) struct KeyFile {
     /// The file containing an Aleo private key, a hex ML-DSA-65 seed (32 bytes), or a hex P-521 scalar (66 bytes).
     #[arg(long)]
     private_key_file: PathBuf,
+    #[command(flatten)]
+    details: KeyDetails,
+}
+
+#[derive(Debug, Args)]
+pub(super) struct KeyDetails {
     /// Public long address of the signer. Omit only for a public-only identity.
     #[arg(long)]
     receiving_address_file: Option<PathBuf>,
@@ -63,7 +93,7 @@ pub struct DerivePublicAddress {
 
 impl DerivePublicAddress {
     pub fn parse<N: Network>(self) -> Result<String> {
-        let (address, _) = self.key.identity(&self.key.read::<N>()?)?;
+        let (address, _) = self.key.details.identity(&self.key.read::<N>()?)?;
         match address {
             BuiltinAddress::Legacy(address) => Ok(address.to_string()),
             BuiltinAddress::Transparent(address) => Ok(address.to_string()),
@@ -75,7 +105,7 @@ impl DerivePublicAddress {
 #[derive(Debug, Parser)]
 pub struct TransferPublic {
     #[command(flatten)]
-    options: BuiltinOptions,
+    options: IntentOptions,
     /// The legacy address or t-address receiving the transfer.
     #[arg(long)]
     recipient: String,
@@ -89,63 +119,99 @@ pub struct TransferPublic {
 #[command(subcommand_precedence_over_arg = true)]
 pub struct StakePublic {
     #[command(flatten)]
-    options: BuiltinOptions,
+    options: IntentOptions,
     #[command(subcommand)]
     action: StakeAction,
 }
 
+#[derive(Debug, Args)]
+pub struct BondValidatorArgs {
+    /// The transparent account authorized to withdraw the bond.
+    #[arg(long)]
+    withdrawal: String,
+    /// The bond amount in microcredits.
+    #[arg(long)]
+    amount: u64,
+    /// The validator commission percentage.
+    #[arg(long)]
+    commission: u8,
+}
+
+#[derive(Debug, Args)]
+pub struct BondPublicArgs {
+    /// The validator receiving the stake.
+    #[arg(long)]
+    validator: String,
+    /// The withdrawal address. Delegators can designate a legacy, P-521, or ML-DSA-65 wallet.
+    #[arg(long)]
+    withdrawal: String,
+    /// The bond amount in microcredits.
+    #[arg(long)]
+    amount: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct UnbondPublicArgs {
+    /// The legacy address or t-address that bonded the stake.
+    #[arg(long)]
+    staker: String,
+    /// The amount to unbond in microcredits.
+    #[arg(long)]
+    amount: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct ClaimUnbondPublicArgs {
+    /// The legacy address or t-address that bonded the stake.
+    #[arg(long)]
+    staker: String,
+}
+
+#[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("state").required(true).multiple(false)))]
+pub struct SetValidatorStateArgs {
+    #[arg(long,action=clap::ArgAction::Set,group="state")]
+    is_open: Option<bool>,
+    /// Accept delegations.
+    #[arg(long, group = "state")]
+    open: bool,
+    /// Refuse new delegations.
+    #[arg(long, group = "state")]
+    closed: bool,
+}
+
 #[derive(Debug, Subcommand)]
-enum StakeAction {
+pub(super) enum StakeAction {
     /// Registers or adds stake to a validator.
-    BondValidator {
-        /// The transparent account authorized to withdraw the bond.
-        #[arg(long)]
-        withdrawal: String,
-        /// The bond amount in microcredits.
-        #[arg(long)]
-        amount: u64,
-        /// The validator commission percentage.
-        #[arg(long)]
-        commission: u8,
-    },
+    BondValidator(BondValidatorArgs),
     /// Delegates stake from a legacy or transparent wallet to a validator.
-    BondPublic {
-        /// The validator receiving the stake.
-        #[arg(long)]
-        validator: String,
-        /// The withdrawal address. Delegators can designate a legacy, P-521, or ML-DSA-65 wallet.
-        #[arg(long)]
-        withdrawal: String,
-        /// The bond amount in microcredits.
-        #[arg(long)]
-        amount: u64,
-    },
+    BondPublic(BondPublicArgs),
     /// Starts unbonding a position delegated to a validator.
-    UnbondPublic {
-        /// The legacy address or t-address that bonded the stake.
-        #[arg(long)]
-        staker: String,
-        /// The amount to unbond in microcredits.
-        #[arg(long)]
-        amount: u64,
-    },
+    UnbondPublic(UnbondPublicArgs),
     /// Claims a matured unbonding withdrawal.
-    ClaimUnbondPublic {
-        /// The legacy address or t-address that bonded the stake.
-        #[arg(long)]
-        staker: String,
-    },
-    /// Sets whether a transparent validator accepts delegations.
-    SetValidatorState {
-        /// Whether the validator accepts delegations.
-        #[arg(long, action = clap::ArgAction::Set, required = true)]
-        is_open: bool,
-    },
+    ClaimUnbondPublic(ClaimUnbondPublicArgs),
+    /// Sets whether a validator accepts delegations.
+    SetValidatorState(SetValidatorStateArgs),
+}
+
+/// Direct staking commands share their arguments and call construction with `stake-public`.
+#[derive(Debug, Args)]
+pub struct StakeCommand<T: Args> {
+    #[command(flatten)]
+    options: IntentOptions,
+    #[command(flatten)]
+    action: T,
+}
+
+impl<T: Args> StakeCommand<T> {
+    pub(super) fn parse<N: Network>(self, action: impl FnOnce(T) -> StakeAction) -> Result<String> {
+        StakePublic { options: self.options, action: action(self.action) }.parse::<N>()
+    }
 }
 
 #[derive(Debug, Args)]
 #[command(group(clap::ArgGroup::new("mode").required(true).multiple(false)))]
-pub(super) struct BuiltinOptions {
+pub(super) struct IntentOptions {
     #[command(flatten)]
     key: KeyFile,
     /// The priority fee in microcredits.
@@ -154,6 +220,9 @@ pub(super) struct BuiltinOptions {
     /// The exclusive expiry block height. Defaults to the current height plus 300 blocks.
     #[arg(long)]
     pub(super) expires_at: Option<u32>,
+    /// The number of blocks from the tip until expiry. Defaults to 300.
+    #[arg(long,conflicts_with="expires_at",value_parser=clap::value_parser!(u32).range(2..))]
+    pub(super) expires_in: Option<u32>,
     /// The REST base URL of the development network.
     #[arg(short, long)]
     pub(super) endpoint: Uri,
@@ -184,10 +253,10 @@ enum SigningKey<N: Network> {
 }
 
 impl KeyFile {
-    pub(super) fn sign_vote<N: Network>(&self, vote: &ProofSwitchVote) -> Result<String> {
+    pub(super) fn sign_vote<N: Network>(&self, vote: &ProtocolVoteMessage) -> Result<String> {
         use snarkvm::console::account::IdentitySignature;
         let key = self.read::<N>()?;
-        let (identity, kem) = self.identity(&key)?;
+        let (identity, kem) = self.details.identity(&key)?;
         let signature = match key {
             SigningKey::Legacy(key) => key.sign(&vote.to_fields::<N>()?, &mut rand::rng())?.to_string(),
             SigningKey::P521(key) => {
@@ -205,8 +274,19 @@ impl KeyFile {
     }
 
     fn read<N: Network>(&self) -> Result<SigningKey<N>> {
-        let contents =
-            Zeroizing::new(fs::read_to_string(&self.private_key_file).context("Failed to read the signing key file")?);
+        self.details.read(&self.private_key_file)
+    }
+}
+
+impl KeyDetails {
+    pub(super) fn is_legacy(&self) -> bool {
+        matches!(self.scheme, SigningScheme::Legacy)
+            && self.public_tag.is_none()
+            && self.receiving_address_file.is_none()
+    }
+
+    fn read<N: Network>(&self, path: &std::path::Path) -> Result<SigningKey<N>> {
+        let contents = Zeroizing::new(fs::read_to_string(path).context("Failed to read the signing key file")?);
         let encoded = contents.trim();
 
         match self.scheme {
@@ -258,9 +338,9 @@ impl TransferPublic {
         self.options.submit(self.action::<N>()?, "credits.aleo public transfer")
     }
 
-    fn action<N: Network>(&self) -> Result<BuiltinAction<N>> {
+    fn action<N: Network>(&self) -> Result<IntentAction<N>> {
         let recipient = parse_public_address(&self.recipient).context("Invalid recipient address")?;
-        Ok(BuiltinAction::Transfer { recipient, amount: self.amount })
+        Ok(IntentAction::transfer_public(recipient, self.amount))
     }
 }
 
@@ -274,35 +354,129 @@ fn parse_public_address<N: Network>(text: &str) -> Result<BuiltinAddress<N>> {
 
 impl StakePublic {
     pub fn parse<N: Network>(self) -> Result<String> {
-        let action = self.action.into_builtin::<N>()?;
+        let action = self.action.into_intent::<N>()?;
         self.options.submit(action, "credits.aleo public staking")
     }
 }
 
 impl StakeAction {
-    fn into_builtin<N: Network>(self) -> Result<BuiltinAction<N>> {
+    fn into_intent<N: Network>(self) -> Result<IntentAction<N>> {
         Ok(match self {
-            Self::BondValidator { withdrawal, amount, commission } => {
-                BuiltinAction::BondValidator { withdrawal: parse_public_address(&withdrawal)?, amount, commission }
+            Self::BondValidator(BondValidatorArgs { withdrawal, amount, commission }) => {
+                IntentAction::bond_validator(parse_public_address(&withdrawal)?, amount, commission)
             }
-            Self::BondPublic { validator, withdrawal, amount } => BuiltinAction::BondPublic {
-                validator: parse_public_address(&validator)?,
-                withdrawal: parse_public_address(&withdrawal)?,
-                amount,
-            },
-            Self::UnbondPublic { staker, amount } => {
-                BuiltinAction::UnbondPublic { staker: parse_public_address(&staker)?, amount }
+            Self::BondPublic(BondPublicArgs { validator, withdrawal, amount }) => {
+                IntentAction::bond_public(parse_public_address(&validator)?, parse_public_address(&withdrawal)?, amount)
             }
-            Self::ClaimUnbondPublic { staker } => {
-                BuiltinAction::ClaimUnbondPublic { staker: parse_public_address(&staker)? }
+            Self::UnbondPublic(UnbondPublicArgs { staker, amount }) => {
+                IntentAction::unbond_public(parse_public_address(&staker)?, amount)
             }
-            Self::SetValidatorState { is_open } => BuiltinAction::SetValidatorState { is_open },
+            Self::ClaimUnbondPublic(ClaimUnbondPublicArgs { staker }) => {
+                IntentAction::claim_unbond_public(parse_public_address(&staker)?)
+            }
+            Self::SetValidatorState(SetValidatorStateArgs { is_open, open, .. }) => {
+                IntentAction::set_validator_state(is_open.unwrap_or(open))
+            }
         })
     }
 }
 
-impl BuiltinOptions {
-    pub(super) fn submit<N: Network>(&self, action: BuiltinAction<N>, operation: &str) -> Result<String> {
+fn ensure_call_is_valid<N: Network>(call: &ProoflessCall<N>, signer: &BuiltinAddress<N>) -> Result<()> {
+    let result = match N::ID {
+        MainnetV0::ID => evaluate_call::<MainnetV0, AleoV0>(call, signer),
+        TestnetV0::ID => evaluate_call::<TestnetV0, AleoTestnetV0>(call, signer),
+        unknown_id => bail!("Unknown network ID ({unknown_id})"),
+    };
+    if let Err(error) = result {
+        bail!(
+            "The network refuses this '{}' transaction from {signer:?}: {error}. Nothing was sent",
+            call.function_name
+        );
+    }
+    Ok(())
+}
+
+/// Evaluates the body of the function that `call`, a `ProoflessCall<N>`, names, for a call by `signer`,
+/// a public account. The process holds `credits.aleo` at the edition that this version of snarkVM ships.
+fn evaluate_call<N: Network, A: Aleo<Network = N>>(call: &dyn Any, signer: &dyn Any) -> Result<()> {
+    let (Some(call), Some(signer)) =
+        (call.downcast_ref::<ProoflessCall<N>>(), signer.downcast_ref::<BuiltinAddress<N>>())
+    else {
+        bail!("The call and the signer are not of network {}", N::ID);
+    };
+    call.function()?;
+    let process = Process::<N>::load()?;
+    let stack = process.get_stack(call.program_id)?;
+    let edition = *stack.program_edition();
+    ensure!(
+        call.edition == edition,
+        "The call is for edition {} of '{}', which is at edition {edition}",
+        call.edition,
+        call.program_id
+    );
+    stack
+        .evaluate_function_without_request::<A>(&call.function_name, signer.plaintext(), &call.inputs)
+        .map_err(|error| anyhow!("{error}"))?;
+    Ok(())
+}
+
+/// Returns the microcredits that the call takes from the public balance of the signer, without the fee.
+fn debit_of<N: Network>(call: &ProoflessCall<N>) -> Result<u64> {
+    // The position of the amount in the inputs of each function that debits the signer.
+    let amount_index = match call.function()? {
+        ProoflessFunction::BondValidator | ProoflessFunction::TransferPublic => 1,
+        ProoflessFunction::BondPublic => 2,
+        ProoflessFunction::UnbondPublic
+        | ProoflessFunction::ClaimUnbondPublic
+        | ProoflessFunction::SetValidatorState => return Ok(0),
+    };
+    match call.inputs.get(amount_index) {
+        Some(Plaintext::Literal(Literal::U64(amount), _)) => Ok(**amount),
+        _ => bail!("Input {amount_index} of '{}' is not an amount in microcredits", call.function_name),
+    }
+}
+
+/// Fails unless the public balance of the signer covers the fee and `debit`, the microcredits that the
+/// call takes. The network debits the fee before it runs the call, so the call cannot pay the fee.
+fn ensure_balance_covers(debit: u64, total_fee: u64, public_balance: u64) -> Result<()> {
+    let required = debit.checked_add(total_fee).ok_or_else(|| anyhow!("The amount and the fee overflow"))?;
+    ensure!(
+        public_balance >= required,
+        "The public balance of {public_balance} is insufficient to pay {debit} microcredits and a fee of {total_fee}"
+    );
+    Ok(())
+}
+
+impl IntentOptions {
+    pub(super) fn from_freeze_options(options: &super::ExecuteOptions, details: KeyDetails) -> Result<Self> {
+        ensure!(options.record.is_none(), "Protocol votes require a public fee");
+        let path =
+            options.private_key_file.as_ref().context("From V25, submit protocol votes with --private-key-file")?;
+        Ok(Self {
+            key: KeyFile { private_key_file: path.into(), details },
+            priority_fee: options.priority_fee,
+            expires_at: None,
+            expires_in: None,
+            endpoint: options.endpoint.parse()?,
+            broadcast: options.broadcast.clone(),
+            dry_run: options.dry_run,
+            store: options.store.clone(),
+            store_format: options.store_format,
+            wait: options.wait,
+            timeout: options.timeout,
+        })
+    }
+
+    pub(super) fn submit<N: Network>(&self, action: IntentAction<N>, operation: &str) -> Result<String> {
+        let key = self.key.read::<N>()?;
+        let (signer, kem) = self.key.details.identity(&key)?;
+        let debit = match &action {
+            IntentAction::Call(call) => {
+                ensure_call_is_valid(call, &signer)?;
+                debit_of(call)?
+            }
+            IntentAction::ProtocolVote(_) => 0,
+        };
         let activation = N::CONSENSUS_HEIGHT(snarkvm::prelude::ConsensusVersion::V25)?;
         ensure!(activation != u32::MAX, "V25 is unscheduled on this network");
         let endpoint = prepare_endpoint(self.endpoint.clone())?;
@@ -312,7 +486,9 @@ impl BuiltinOptions {
         ensure!(next_height >= activation, "{operation} activates at block {activation}");
         let expires_at = match self.expires_at {
             Some(expires_at) => expires_at,
-            None => height.checked_add(DEFAULT_EXPIRY_BLOCKS).context("The default expiry exceeds u32")?,
+            None => height
+                .checked_add(self.expires_in.unwrap_or(DEFAULT_EXPIRY_BLOCKS))
+                .context("The default expiry exceeds u32")?,
         };
         ensure!(expires_at > next_height, "The expiry must be after candidate block {next_height}");
 
@@ -322,7 +498,15 @@ impl BuiltinOptions {
             Developer::http_get_json::<N, Option<N::StateRoot>>(&endpoint, &format!("stateRoot/{height}"))?
                 .flatten()
                 .context("The node did not return the state root at its latest height")?;
-        let transaction = self.build_transaction::<N, _>(action, genesis, state_root, expires_at, &mut rand::rng())?;
+        let check_balance = self.store.is_none()
+            || !matches!(&action, IntentAction::Call(call) if call.function()? == ProoflessFunction::TransferPublic);
+        let transaction =
+            self.sign_transaction(action, (genesis, state_root, expires_at), (key, signer, kem), &mut rand::rng())?;
+        // Stored transfers can be prepared before funding. The VM checks the fee on admission.
+        if check_balance {
+            let balance = Developer::get_public_balance::<N>(&endpoint, &signer.plaintext())?.unwrap_or(0);
+            ensure_balance_covers(debit, *transaction.fee_amount()?, balance)?;
+        }
 
         Developer::handle_transaction(
             Some(&endpoint),
@@ -337,17 +521,28 @@ impl BuiltinOptions {
         )
     }
 
+    #[cfg(test)]
     fn build_transaction<N: Network, R: Rng + CryptoRng>(
         &self,
-        action: BuiltinAction<N>,
+        action: IntentAction<N>,
         genesis: N::BlockHash,
         state_root: N::StateRoot,
         expires_at: u32,
         rng: &mut R,
     ) -> Result<Transaction<N>> {
         let key = self.key.read::<N>()?;
-        let (signer, kem) = self.key.identity(&key)?;
-        let mut body = BuiltinBody {
+        let (signer, kem) = self.key.details.identity(&key)?;
+        self.sign_transaction(action, (genesis, state_root, expires_at), (key, signer, kem), rng)
+    }
+
+    fn sign_transaction<N: Network, R: Rng + CryptoRng>(
+        &self,
+        action: IntentAction<N>,
+        (genesis, state_root, expires_at): (N::BlockHash, N::StateRoot, u32),
+        (key, signer, kem): (SigningKey<N>, BuiltinAddress<N>, KemBinding),
+        rng: &mut R,
+    ) -> Result<Transaction<N>> {
+        let mut body = IntentBody {
             network: N::ID,
             genesis,
             state_root,
@@ -358,17 +553,17 @@ impl BuiltinOptions {
             signer,
             action,
         };
-        body.base_fee = body.minimum_base_fee_for(match self.key.scheme {
+        body.base_fee = body.minimum_base_fee_for(match self.key.details.scheme {
             SigningScheme::Legacy => BuiltinScheme::Legacy,
             SigningScheme::MlDsa65 => BuiltinScheme::MlDsa65,
             SigningScheme::P521 => BuiltinScheme::P521,
         })?;
         let signed = match key {
-            SigningKey::Legacy(key) => SignedBuiltin::sign_legacy(body, &key, rng)?,
-            SigningKey::MlDsa65(key) => SignedBuiltin::sign_identity(body, ZSigningKey::MlDsa65(&key), kem)?,
-            SigningKey::P521(key) => SignedBuiltin::sign_identity(body, ZSigningKey::P521(&key), kem)?,
+            SigningKey::Legacy(key) => SignedIntent::sign_legacy(body, &key, rng)?,
+            SigningKey::MlDsa65(key) => SignedIntent::sign_identity(body, ZSigningKey::MlDsa65(&key), kem)?,
+            SigningKey::P521(key) => SignedIntent::sign_identity(body, ZSigningKey::P521(&key), kem)?,
         };
-        Transaction::from_builtin(signed)
+        Transaction::from_intent(signed)
     }
 }
 
@@ -500,10 +695,11 @@ mod tests {
             let expires_at = command.options.expires_at.context("Expected an expiry block height")?;
             let transaction =
                 command.options.build_transaction(command.action::<N>()?, genesis, state_root, expires_at, rng)?;
-            let signed = transaction.builtin().context("Expected a built-in transaction")?;
+            assert!(transaction.is_proofless_execution());
+            let signed = transaction.intent().context("Expected a proof-less transaction")?;
             signed.verify()?;
             assert_eq!(signed.body.signer, signer);
-            assert_eq!(signed.body.action, BuiltinAction::Transfer { recipient, amount: 1_000_000 });
+            assert_eq!(signed.body.action, IntentAction::transfer_public(recipient, 1_000_000));
             assert_eq!(signed.body.genesis, genesis);
             assert_eq!(signed.body.state_root, state_root);
             assert_eq!(signed.body.expires_at, 420);
@@ -528,30 +724,74 @@ mod tests {
             (validator.to_string(), BuiltinAddress::Transparent(validator)),
             (cold.to_string(), BuiltinAddress::Transparent(cold)),
         ] {
-            let bond =
-                StakeAction::BondPublic { validator: validator.to_string(), withdrawal: text, amount: 10_000_000_000 };
-            assert_eq!(bond.into_builtin::<N>()?, BuiltinAction::BondPublic {
-                validator: BuiltinAddress::Transparent(validator),
-                withdrawal,
-                amount: 10_000_000_000
+            let bond = StakeAction::BondPublic(BondPublicArgs {
+                validator: validator.to_string(),
+                withdrawal: text,
+                amount: 10_000_000_000,
             });
+            assert_eq!(
+                bond.into_intent::<N>()?,
+                IntentAction::bond_public(BuiltinAddress::Transparent(validator), withdrawal, 10_000_000_000)
+            );
         }
         {
             assert_eq!(
-                StakeAction::UnbondPublic { staker: owner.to_string(), amount: 1_000_000 }.into_builtin::<N>()?,
-                BuiltinAction::UnbondPublic { staker: BuiltinAddress::Legacy(owner), amount: 1_000_000 }
+                StakeAction::UnbondPublic(UnbondPublicArgs { staker: owner.to_string(), amount: 1_000_000 })
+                    .into_intent::<N>()?,
+                IntentAction::unbond_public(BuiltinAddress::Legacy(owner), 1_000_000)
             );
             assert_eq!(
-                StakeAction::ClaimUnbondPublic { staker: owner.to_string() }.into_builtin::<N>()?,
-                BuiltinAction::ClaimUnbondPublic { staker: BuiltinAddress::Legacy(owner) }
+                StakeAction::ClaimUnbondPublic(ClaimUnbondPublicArgs { staker: owner.to_string() })
+                    .into_intent::<N>()?,
+                IntentAction::claim_unbond_public(BuiltinAddress::Legacy(owner))
             );
         }
-        let mixed = StakeAction::BondPublic {
+        let mixed = StakeAction::BondPublic(BondPublicArgs {
             validator: validator.to_string(),
             withdrawal: owner.to_string(),
             amount: 10_000_000_000,
+        });
+        assert!(mixed.into_intent::<N>().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn direct_staking_commands_and_expiry() -> Result<()> {
+        let parse = |args: &[&str]| {
+            CLI::try_parse_from(["snarkos", "developer"].into_iter().chain(args.iter().copied()).chain([
+                "--private-key-file",
+                "key",
+                "--endpoint",
+                "http://localhost:3030",
+                "--dry-run",
+            ]))
         };
-        assert!(mixed.into_builtin::<N>().is_ok());
+        for args in [
+            vec!["bond-validator", "--withdrawal", "address", "--amount", "1000000", "--commission", "1"],
+            vec!["bond-public", "--validator", "address", "--withdrawal", "address", "--amount", "1000000"],
+            vec!["unbond-public", "--staker", "address", "--amount", "1"],
+            vec!["claim-unbond-public", "--staker", "address", "--expires-in", "2"],
+            vec!["set-validator-state", "--open"],
+            vec!["set-validator-state", "--closed"],
+        ] {
+            parse(&args)?;
+        }
+        assert!(parse(&["set-validator-state", "--open", "--closed"]).is_err());
+        assert!(parse(&["set-validator-state", "--closed", "--expires-in", "1"]).is_err());
+        assert!(parse(&["set-validator-state", "--closed", "--expires-at", "10", "--expires-in", "3"]).is_err());
+        assert!(ensure_balance_covers(1_000_000, 3000, 1_002_999).is_err());
+        ensure_balance_covers(1_000_000, 3000, 1_003_000)?;
+        assert!(ensure_balance_covers(u64::MAX, 1, u64::MAX).is_err());
+        let signer = BuiltinAddress::<TestnetV0>::Transparent(TAddress::from_ml_dsa_65_public_key(
+            &MlDsa65SigningKey::from_seed(&[17; 32]).public_key(),
+        )?);
+        let IntentAction::Call(call) = IntentAction::bond_public(signer, signer, 1_000_000) else {
+            bail!("Expected public call")
+        };
+        assert_eq!(debit_of(&call)?, 1_000_000);
+        assert!(ensure_call_is_valid(&call, &signer).is_err());
+        let IntentAction::Call(call) = IntentAction::set_validator_state(true) else { bail!("Expected public call") };
+        ensure_call_is_valid(&call, &signer)?;
         Ok(())
     }
 
@@ -581,22 +821,14 @@ mod tests {
                 ml_dsa_path,
                 validator,
                 vec!["bond-validator", "--withdrawal", &signer_text, "--amount", "100000000", "--commission", "7"],
-                BuiltinAction::BondValidator {
-                    withdrawal: BuiltinAddress::Transparent(staker),
-                    amount: 100_000_000,
-                    commission: 7,
-                },
+                IntentAction::bond_validator(BuiltinAddress::Transparent(staker), 100_000_000, 7),
             ),
             (
                 "p521",
                 p521_path,
                 staker,
                 vec!["bond-validator", "--withdrawal", &validator_text, "--amount", "100000000", "--commission", "3"],
-                BuiltinAction::BondValidator {
-                    withdrawal: BuiltinAddress::Transparent(validator),
-                    amount: 100_000_000,
-                    commission: 3,
-                },
+                IntentAction::bond_validator(BuiltinAddress::Transparent(validator), 100_000_000, 3),
             ),
             (
                 "p521",
@@ -611,32 +843,32 @@ mod tests {
                     "--amount",
                     "100000000",
                 ],
-                BuiltinAction::BondPublic {
-                    validator: BuiltinAddress::Transparent(validator),
-                    withdrawal: BuiltinAddress::Transparent(staker),
-                    amount: 100_000_000,
-                },
+                IntentAction::bond_public(
+                    BuiltinAddress::Transparent(validator),
+                    BuiltinAddress::Transparent(staker),
+                    100_000_000,
+                ),
             ),
             (
                 "p521",
                 p521_path,
                 staker,
                 vec!["unbond-public", "--staker", &signer_text, "--amount", "100000000"],
-                BuiltinAction::UnbondPublic { staker: BuiltinAddress::Transparent(staker), amount: 100_000_000 },
+                IntentAction::unbond_public(BuiltinAddress::Transparent(staker), 100_000_000),
             ),
             (
                 "p521",
                 p521_path,
                 staker,
                 vec!["claim-unbond-public", "--staker", &signer_text],
-                BuiltinAction::ClaimUnbondPublic { staker: BuiltinAddress::Transparent(staker) },
+                IntentAction::claim_unbond_public(BuiltinAddress::Transparent(staker)),
             ),
             (
                 "p521",
                 p521_path,
                 staker,
                 vec!["set-validator-state", "--is-open", "false"],
-                BuiltinAction::SetValidatorState { is_open: false },
+                IntentAction::set_validator_state(false),
             ),
         ];
         let arguments = |scheme, path| {
@@ -668,13 +900,14 @@ mod tests {
             assert!(command.options.wait);
             assert_eq!(command.options.timeout, 180);
             let tx = command.options.build_transaction::<N, _>(
-                command.action.into_builtin()?,
+                command.action.into_intent()?,
                 genesis,
                 state_root,
                 420,
                 &mut rand::rng(),
             )?;
-            let signed = tx.builtin().context("Expected a built-in transaction")?;
+            assert!(tx.is_proofless_execution());
+            let signed = tx.intent().context("Expected a proof-less transaction")?;
             assert_eq!(signed.body.signer, BuiltinAddress::Transparent(signer));
             assert_eq!(signed.body.action, expected_action);
             assert_eq!(signed.body.base_fee, signed.body.minimum_base_fee_for(signed.scheme())?);
